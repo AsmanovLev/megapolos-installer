@@ -131,6 +131,24 @@ var migrations = []migration{
 		Sentinel:     colSentinel("catalog", "kind"),
 		ExpectColumn: "catalog.kind",
 	},
+	{
+		// Иерархия доменов и наследуемая публичность. Миграция идемпотентна.
+		Name:         "039-add-hierarchy-and-is_public.sql",
+		Sentinel:     colSentinel("domain", "parent_id"),
+		ExpectColumn: "domain.parent_id",
+	},
+	{
+		// Backfill parent_id для существующих доменов. Скрипт идемпотентен
+		// (UPDATE только строк с parent_id IS NULL), сентинела нет.
+		Name: "040-backfill-domain-parent_id.sql",
+	},
+	{
+		// Несколько портов у контейнера. Таблица может быть создана раньше
+		// через mikro-orm schema:update, поэтому сентинела нет: миграция
+		// обязана выполнить идемпотентный backfill старых outer_port/domain.
+		Name:        "041-add-container-port.sql",
+		ExpectTable: "container_port",
+	},
 }
 
 // colSentinel — SQL-проверка существования колонки.

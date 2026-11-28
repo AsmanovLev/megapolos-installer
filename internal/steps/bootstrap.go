@@ -649,13 +649,18 @@ built:
 			apiURL = "https://" + c.O.BaseDomain + ":5104"
 		}
 	}
-	container := map[string]any{
-		"name": appName, "role": "app", "node": nodeID, "image": imageID,
-		"outerPort": 3000, "volumes": []any{}, "dbs": []any{},
-		"envs": []any{map[string]any{"name": "MEGAPOLOS_SERVER", "value": apiURL}},
+	port := map[string]any{
+		"role": "default", "innerPort": 80, "outerPort": 3000,
 	}
 	if c.O.GUIDomain != "" {
-		container["domain"] = map[string]any{"domainData": map[string]any{"name": c.O.GUIDomain}}
+		port["domain"] = map[string]any{
+			"domainData": map[string]any{"name": c.O.GUIDomain},
+		}
+	}
+	container := map[string]any{
+		"name": appName, "role": "app", "node": nodeID, "image": imageID,
+		"ports": []any{port}, "volumes": []any{}, "dbs": []any{},
+		"envs": []any{map[string]any{"name": "MEGAPOLOS_SERVER", "value": apiURL}},
 	}
 	// createConfiguratedInstance и updateNode — «тяжёлые»: внутри updateNode
 	// ядро синхронно гоняет ansible (deploy_native + reconcile СУБД). Это

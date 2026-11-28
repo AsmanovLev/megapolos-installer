@@ -362,7 +362,8 @@ fi
 #
 # Файлы 026/027/029/030/031/032/033/035/036/037/038 не идемпотентны, поэтому
 # перед выполнением проверяется сентинел — «объект уже есть». Сентинелы
-# синхронизированы с internal/steps/migrations.go.
+# синхронизированы с internal/steps/migrations.go. 039 идемпотентна, 040/041 —
+# миграции данных с идемпотентными UPDATE/INSERT.
 MIG_TABLE=megapolos_schema_migration
 CORE_INSTALL="$INSTALL_DIR/megapolos-core/install"
 
@@ -398,6 +399,9 @@ mig_sentinel() {
     036-*) echo "SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name='certificate' LIMIT 1" ;;
     037-*) echo "SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name='catalog' LIMIT 1" ;;
     038-*) echo "SELECT 1 FROM information_schema.columns WHERE table_name='catalog' AND column_name='kind' LIMIT 1" ;;
+    039-*) echo "SELECT 1 FROM information_schema.columns WHERE table_name='domain' AND column_name='parent_id' LIMIT 1" ;;
+    040-*) echo "" ;;
+    041-*) echo "" ;;
     *) echo "" ;;
   esac
 }
@@ -407,7 +411,7 @@ mig_sentinel() {
 # существующей БД они упали бы на «already exists».
 mig_in_registry() {
   case "$1" in
-    02[6-9]-*|03[0-9]-*) return 0 ;;
+    02[6-9]-*|03[0-9]-*|04[0-9]-*) return 0 ;;
     *) return 1 ;;
   esac
 }
