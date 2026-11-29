@@ -328,19 +328,19 @@ func ensureRegistry(c *Ctx, w io.Writer, nodeID string) error {
 	if base == "" {
 		base = "megapolos.local"
 	}
-	globalHost := "registry." + base
-	localHost := "registry.local." + base
+	// Домены registry (local/global) назначает ensureClusterDomains как
+	// сущности Domain (docker_registry.local_domain_id/global_domain_id).
+	// Строковые host-поля здесь не задаём: иначе в БД появятся имена, не
+	// связанные с иерархией доменов.
 	_, err = gql(c, w, "mutation($values: DockerRegistryInput!) { createDockerRegistry(values: $values) { id } }",
 		map[string]any{"values": map[string]any{
-			"name": "default", "host": globalHost,
-			"localHost": localHost, "globalHost": globalHost,
-			"port": 443, "node": nodeID,
+			"name": "default", "port": 443, "node": nodeID,
 			"user": "megapolos", "password": "megapolos", "isDefault": true,
 		}})
 	if err != nil {
 		return fmt.Errorf("createDockerRegistry: %w", err)
 	}
-	fmt.Fprintf(w, "docker registry 'default' (%s / %s) создан\n", localHost, globalHost)
+	fmt.Fprintf(w, "docker registry 'default' создан (домены назначит ensureClusterDomains, база %s)\n", base)
 	return nil
 }
 

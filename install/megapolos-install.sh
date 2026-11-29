@@ -404,6 +404,7 @@ mig_sentinel() {
     041-*) echo "" ;;
     042-*) echo "SELECT 1 FROM information_schema.columns WHERE table_name='zone' AND column_name='supports_local_network' LIMIT 1" ;;
     043-*) echo "" ;;
+    044-*) echo "SELECT 1 FROM information_schema.columns WHERE table_name='cluster_settings' AND column_name='local_api_domain_id' LIMIT 1" ;;
     *) echo "" ;;
   esac
 }

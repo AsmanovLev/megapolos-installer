@@ -162,6 +162,13 @@ var migrations = []migration{
 		// и registry. Идемпотентна (INSERT/UPDATE ... WHERE NOT EXISTS/NULL).
 		Name: "043-backfill-zones.sql",
 	},
+	{
+		// Системные домены как сущности: api/gui в cluster_settings,
+		// local/global domain у registry. Ссылки на domain.
+		Name:         "044-add-service-domain-links.sql",
+		Sentinel:     colSentinel("cluster_settings", "local_api_domain_id"),
+		ExpectColumn: "cluster_settings.local_api_domain_id",
+	},
 }
 
 // colSentinel — SQL-проверка существования колонки.
