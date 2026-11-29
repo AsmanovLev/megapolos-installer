@@ -68,6 +68,9 @@ type Opts struct {
 	AddSelfNode       bool
 	NodeRootPassword  string
 	BaseDomain        string     // базовый домен инстансов (megapolos.local); пусто = не создавать
+	ZoneLocalNetwork  bool       // default-зона: локальная сеть
+	ZoneGlobalNetwork bool       // default-зона: глобальная сеть
+	ZoneVpn           bool       // default-зона: VPN
 	SrcKind          SourceKind // разрешённый источник (ResolveSource)
 	SrcHuman         string     // человекочитаемый вердикт источника
 	Source           string     //原始 --source 标志值 (auto|bundle|gitlab|local|custom)

@@ -149,6 +149,19 @@ var migrations = []migration{
 		Name:        "041-add-container-port.sql",
 		ExpectTable: "container_port",
 	},
+	{
+		// Зоны (Zone/Hosting), локальные/глобальные адреса и домены нод,
+		// два корневых домена, видимость registry, поля Certificate.
+		Name:         "042-add-zones-and-local-global-networks.sql",
+		Sentinel:     colSentinel("zone", "supports_local_network"),
+		ExpectTable:  "zone",
+		ExpectColumn: "node.local_address",
+	},
+	{
+		// Backfill зон, корней, legacy host -> address/domain, конфигураций
+		// и registry. Идемпотентна (INSERT/UPDATE ... WHERE NOT EXISTS/NULL).
+		Name: "043-backfill-zones.sql",
+	},
 }
 
 // colSentinel — SQL-проверка существования колонки.

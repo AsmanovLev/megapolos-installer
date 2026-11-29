@@ -433,6 +433,9 @@ func main() {
 		selfNode     = flag.String("self-node", envOr("MEGAPOLOS_ADD_SELF_NODE", "auto"), "true/false/auto: добавить этот хост как ноду")
 		nodePass     = flag.String("node-root-password", envOr("MEGAPOLOS_NODE_ROOT_PASSWORD", "megapolos"), "пароль root для SSH себя-ноды")
 		baseDomain   = flag.String("base-domain", envOr("MEGAPOLOS_BASE_DOMAIN", "megapolos.local"), "базовый домен инстансов (пусто = не создавать)")
+		zoneLocal    = flag.Bool("zone-local-network", envBool("MEGAPOLOS_ZONE_LOCAL_NETWORK", true), "default-зона: поддерживает локальную сеть")
+		zoneGlobal   = flag.Bool("zone-global-network", envBool("MEGAPOLOS_ZONE_GLOBAL_NETWORK", true), "default-зона: поддерживает глобальную сеть")
+		zoneVpn      = flag.Bool("zone-vpn", envBool("MEGAPOLOS_ZONE_VPN", true), "default-зона: поддерживает VPN")
 		swapMode     = flag.String("swap", envOr("MEGAPOLOS_SWAP", "auto"), "swap: auto (только при RAM<8G) | force | skip")
 		networkMode  = flag.String("network-mode", envOr("MEGAPOLOS_NETWORK_MODE", "native"), "рантайм сети: native (без Docker Swarm, целевая модель) | swarm")
 		// F7: пример пула не должен быть диапазоном, типичным для LAN облачных ВМ
@@ -788,6 +791,9 @@ func main() {
 		NpmRegistry:       npmRegistry,
 		NodeRootPassword:  *nodePass,
 		BaseDomain:        *baseDomain,
+		ZoneLocalNetwork:  *zoneLocal,
+		ZoneGlobalNetwork: *zoneGlobal,
+		ZoneVpn:           *zoneVpn,
 		GUI:               *guiOn || *guiApp,
 		GUIApp:            *guiApp,
 		GUIDomain:         guiDomainVal,

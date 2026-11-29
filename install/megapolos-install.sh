@@ -402,6 +402,8 @@ mig_sentinel() {
     039-*) echo "SELECT 1 FROM information_schema.columns WHERE table_name='domain' AND column_name='parent_id' LIMIT 1" ;;
     040-*) echo "" ;;
     041-*) echo "" ;;
+    042-*) echo "SELECT 1 FROM information_schema.columns WHERE table_name='zone' AND column_name='supports_local_network' LIMIT 1" ;;
+    043-*) echo "" ;;
     *) echo "" ;;
   esac
 }

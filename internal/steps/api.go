@@ -125,6 +125,9 @@ func baseDomainStep() Step {
 				map[string]any{"values": map[string]any{
 					"name":         c.O.BaseDomain,
 					"isBaseDomain": true,
+					"scope":        "global",
+					"kind":         "root",
+					"isPublic":     true,
 				}})
 			if err != nil {
 				return fmt.Errorf("createDomain: %w", err)
