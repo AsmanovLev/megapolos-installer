@@ -9,7 +9,7 @@ import (
 func TestRenderCoreConfig(t *testing.T) {
 	// swarm (networkMode=""): сетевые поля не пишутся — обратная совместимость
 	s := RenderCoreConfig("SECRET", "megapolos", "PASS123", "megapolos", false, true, "", "", 24,
-		DefaultCatalogURL, "")
+		DefaultCatalogURL, "", "REG_PASS")
 	var m map[string]any
 	if err := json.Unmarshal([]byte(s), &m); err != nil {
 		t.Fatalf("невалидный JSON: %v\n%s", err, s)
@@ -20,11 +20,14 @@ func TestRenderCoreConfig(t *testing.T) {
 	if m["connectionString"] != "postgres://megapolos:PASS123@localhost:5432/megapolos" {
 		t.Errorf("connectionString: %v", m["connectionString"])
 	}
-	if m["devMode"] != true || m["debug"] != false || m["noRoot"] != true {
+	if m["useInternalCertificates"] != true || m["debug"] != false || m["noRoot"] != true {
 		t.Errorf("flags: %v", m)
 	}
 	if m["catalogUrl"] != DefaultCatalogURL {
 		t.Errorf("catalogUrl: %v (ждали %s)", m["catalogUrl"], DefaultCatalogURL)
+	}
+	if m["registryPassword"] != "REG_PASS" {
+		t.Errorf("registryPassword: %v", m["registryPassword"])
 	}
 	// пустой serviceKey не должен попадать в JSON (omitempty)
 	if _, ok := m["catalogServiceKey"]; ok {
@@ -35,7 +38,7 @@ func TestRenderCoreConfig(t *testing.T) {
 func TestRenderCoreConfig_Catalog(t *testing.T) {
 	// явный адрес не подменяется дефолтом
 	s := RenderCoreConfig("S", "u", "p", "d", false, false, "", "", 24,
-		"http://localhost:5000", "svc-key")
+		"http://localhost:5000", "svc-key", "REG_PASS")
 	var m map[string]any
 	if err := json.Unmarshal([]byte(s), &m); err != nil {
 		t.Fatalf("невалидный JSON: %v\n%s", err, s)
@@ -48,7 +51,7 @@ func TestRenderCoreConfig_Catalog(t *testing.T) {
 	}
 
 	// пустой адрес → дефолт (пустой catalogUrl ломает App Store)
-	s = RenderCoreConfig("S", "u", "p", "d", false, false, "", "", 24, "  ", "")
+	s = RenderCoreConfig("S", "u", "p", "d", false, false, "", "", 24, "  ", "", "REG_PASS")
 	m = map[string]any{}
 	if err := json.Unmarshal([]byte(s), &m); err != nil {
 		t.Fatalf("невалидный JSON: %v\n%s", err, s)

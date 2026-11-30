@@ -21,7 +21,7 @@ const DefaultCatalogURL = "https://catalog.megapolos.net"
 // конфиге ломает App Store ("catalogUrl is not configured"). catalogServiceKey
 // нужен только для публикации манифестов (POST /apps/publish) и пишется лишь
 // при непустом значении.
-func RenderCoreConfig(secret, dbUser, dbPass, dbName string, debug, devMode bool, networkMode, networkPool string, nodeSubnetPrefix int, catalogURL, catalogServiceKey string) string {
+func RenderCoreConfig(secret, dbUser, dbPass, dbName string, debug, internalCertificates bool, networkMode, networkPool string, nodeSubnetPrefix int, catalogURL, catalogServiceKey, registryPassword string) string {
 	if strings.TrimSpace(catalogURL) == "" {
 		catalogURL = DefaultCatalogURL
 	}
@@ -33,7 +33,7 @@ func RenderCoreConfig(secret, dbUser, dbPass, dbName string, debug, devMode bool
 		RegistryUser      string `json:"registryUser"`
 		RegistryPassword  string `json:"registryPassword"`
 		Debug             bool   `json:"debug"`
-		DevMode           bool   `json:"devMode"`
+		UseInternalCerts  bool   `json:"useInternalCertificates"`
 		NetworkMode       string `json:"networkMode,omitempty"`
 		NetworkSubnet     string `json:"networkSubnet,omitempty"`
 		NetworkPool       string `json:"networkPool,omitempty"`
@@ -47,12 +47,14 @@ func RenderCoreConfig(secret, dbUser, dbPass, dbName string, debug, devMode bool
 		Secret: secret,
 		ConnectionString: fmt.Sprintf(
 			"postgres://%s:%s@localhost:5432/%s", dbUser, dbPass, dbName),
-		// registry: локальный приватный registry платформы (install.ts INSTALL REGISTRY)
+		// registry: локальный приватный registry платформы (install.ts INSTALL REGISTRY).
+		// Пароль генерируется установщиком (или берётся из существующей
+		// установки); дефолтный megapolos/megapolos больше не используется.
 		RegistryHost:      "localhost",
 		RegistryUser:      "megapolos",
-		RegistryPassword:  "megapolos",
+		RegistryPassword:  registryPassword,
 		Debug:             debug,
-		DevMode:           devMode,
+		UseInternalCerts:  internalCertificates,
 		PublicSchema:      false,
 		NoRoot:            true, // noRoot=true безопасно и при root-запуске
 		CatalogURL:        catalogURL,

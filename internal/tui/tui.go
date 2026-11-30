@@ -280,7 +280,7 @@ func Run(o *steps.Opts, jobs int) (runErr error) {
 	}
 	form.AddFormItem(newMarkerField("Каталог приложений", o.CatalogURL, 0, false, func(s string) { o.CatalogURL = strings.TrimSpace(s) }))
 	form.AddCheckbox("HTTPS для GUI (:4443)", o.GUITLS, func(b bool) { o.GUITLS = b })
-	form.AddCheckbox("devMode (localhost, self-signed CA)", o.DevMode, func(b bool) { o.DevMode = b })
+	form.AddCheckbox("Внутренние сертификаты (Megapolos CA вместо Let's Encrypt)", o.InternalCertificates, func(b bool) { o.InternalCertificates = b })
 	form.AddCheckbox("debug-логи ядра", o.Debug, func(b bool) { o.Debug = b })
 	swapInitial := o.Swap == "force" || ((o.Swap == "" || o.Swap == "auto") && localNeedSwap())
 	form.AddCheckbox("swap 2G (при <8G RAM)", swapInitial, func(b bool) {
@@ -342,15 +342,10 @@ func Run(o *steps.Opts, jobs int) (runErr error) {
 			o.AddSelfNode = true
 			if o.BaseDomain != "" {
 				o.GUIDomain = "gui." + o.BaseDomain
-				o.APIURL = "https://" + o.BaseDomain + ":5104"
 			}
-			o.DevMode = true // standalone: self-signed CA от ядра, certbot не нужен
 		}
 		if o.GUIApp && o.GUIDomain == "" && o.BaseDomain != "" {
 			o.GUIDomain = "gui." + o.BaseDomain
-		}
-		if o.BaseDomain != "" && o.APIURL == "" && !o.DevMode {
-			o.APIURL = "https://" + o.BaseDomain + ":5104"
 		}
 		if o.CoreRef == "" || o.GUIRef == "" {
 			runErr = fmt.Errorf("core/gui ref не могут быть пустыми")

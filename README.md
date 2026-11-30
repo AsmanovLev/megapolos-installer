@@ -59,6 +59,12 @@ sudo /mnt/megapolos-bundle/installer --no-tui --yes   # headless
   повторить одну стадию.
 - `--doctor` — диагностика; `--info` — последние ansible-логи.
 - `--swap=auto|force|skip`, `--self-node=true|false|auto` — строковые, через `=`.
+- `--node-root-password=<пароль>` — пароль root для себя-ноды. Если не задан,
+  генерируется случайный; значение сохраняется в
+  `/root/megapolos-node-root-password.txt`.
+- Пароль registry генерируется случайным (или берётся из существующей установки;
+  можно задать `MEGAPOLOS_REGISTRY_PASSWORD`). Файл:
+  `/root/megapolos-registry-password.txt`.
 - `--yes --no-tui` — headless без вопросов.
 - `--network-mode=native|swarm` — рантайм сети ядра. По умолчанию **native**:
   установщик **не выполняет `docker swarm init`** (Swarm в native не нужен),

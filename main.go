@@ -80,6 +80,15 @@ func randomHex(n int) string {
 	return hex.EncodeToString(b)
 }
 
+// writeSecretFile — сохраняет сгенерированный секрет в файл 0600.
+func writeSecretFile(path, value string, enabled bool) {
+	if !enabled || value == "" {
+		return
+	}
+	_ = os.WriteFile(path, []byte(value+"\n"), 0o600)
+	_ = os.Chmod(path, 0o600)
+}
+
 // readVMEnv — KEY=VALUE из cloud-init write_files (проброшенные порты QEMU).
 func readVMEnv(path string) map[string]string {
 	out := map[string]string{}
@@ -114,18 +123,20 @@ func detectLANIP() string {
 	return ""
 }
 
-// existingConfig — secret и пароль БД из существующего config.json (идемпотентность).
-func existingConfig(coreDir string) (secret, dbPass string) {
+// existingConfig — secret, пароль БД и пароль registry из существующего
+// config.json (идемпотентность повторной установки).
+func existingConfig(coreDir string) (secret, dbPass, registryPass string) {
 	b, err := os.ReadFile(filepath.Join(coreDir, "config", "config.json"))
 	if err != nil {
-		return "", ""
+		return "", "", ""
 	}
 	var cfg struct {
 		Secret           string `json:"secret"`
 		ConnectionString string `json:"connectionString"`
+		RegistryPassword string `json:"registryPassword"`
 	}
 	if json.Unmarshal(b, &cfg) != nil {
-		return "", ""
+		return "", "", ""
 	}
 	secret = cfg.Secret
 	// postgres://user:pass@host:port/db
@@ -139,7 +150,7 @@ func existingConfig(coreDir string) (secret, dbPass string) {
 			}
 		}
 	}
-	return secret, dbPass
+	return secret, dbPass, cfg.RegistryPassword
 }
 
 // installerCfgPath — путь к сохранённому конфигу установщика (для --resume).
@@ -152,49 +163,51 @@ func saveInstallerCfg(opts *steps.Opts) {
 		return
 	}
 	cfg := struct {
-		Source            string
-		CoreRef           string
-		GUIRef            string
-		APIURL            string
-		CatalogURL        string
-		CatalogServiceKey string
-		GUI               bool
-		GUIApp            bool
-		GUIDomain         string
-		GUITLS            bool
-		Standalone        bool
-		NetworkMode       string
-		NetworkPool       string
-		NodeSubnetPrefix  int
-		BaseDomain        string
-		RepoPackages      bool
-		ForceCompat       bool
-		DevMode           bool
-		DBName            string
-		DBUser            string
-		InstallDir        string
-		NodeRootPass      string
-		Swap              string
-		HostIP            string
+		Source               string
+		CoreRef              string
+		GUIRef               string
+		APIURL               string
+		CatalogURL           string
+		CatalogServiceKey    string
+		GUI                  bool
+		GUIApp               bool
+		GUIDomain            string
+		GUITLS               bool
+		Standalone           bool
+		NetworkMode          string
+		NetworkPool          string
+		NodeSubnetPrefix     int
+		BaseDomain           string
+		RepoPackages         bool
+		ForceCompat          bool
+		InternalCertificates bool
+		DBName               string
+		DBUser               string
+		InstallDir           string
+		NodeRootPass         string
+		Swap                 string
+		HostIP               string
 		// Секреты: нужны, чтобы восстановиться после потери config.json
 		// (например удалили /opt/megapolos) при живой БД — иначе новый
 		// пароль роли ≠ пароль в БД → 28P01.
-		Secret string
-		DBPass string
+		Secret       string
+		DBPass       string
+		RegistryPass string
 	}{
 		Source: opts.Source, CoreRef: opts.CoreRef, GUIRef: opts.GUIRef,
 		APIURL: opts.APIURL, GUI: opts.GUI, GUIApp: opts.GUIApp,
 		CatalogURL: opts.CatalogURL, CatalogServiceKey: opts.CatalogServiceKey,
 		GUIDomain: opts.GUIDomain, GUITLS: opts.GUITLS,
-		Standalone: opts.Standalone,
+		Standalone:  opts.Standalone,
 		NetworkMode: opts.NetworkMode, NetworkPool: opts.NetworkPool,
 		NodeSubnetPrefix: opts.NodeSubnetPrefix,
 		BaseDomain:       opts.BaseDomain, RepoPackages: opts.RepoPackages,
-		ForceCompat:      opts.ForceCompat, DevMode: opts.DevMode,
-		DBName:           opts.DBName, DBUser: opts.DBUser,
-		InstallDir:       opts.InstallDir, NodeRootPass: opts.NodeRootPassword,
+		ForceCompat: opts.ForceCompat, InternalCertificates: opts.InternalCertificates,
+		DBName: opts.DBName, DBUser: opts.DBUser,
+		InstallDir: opts.InstallDir, NodeRootPass: opts.NodeRootPassword,
 		Swap: opts.Swap, HostIP: opts.HostIP,
 		Secret: opts.Secret, DBPass: opts.DBPass,
+		RegistryPass: opts.RegistryPassword,
 	}
 	b, _ := json.MarshalIndent(cfg, "", "  ")
 	_ = os.WriteFile(installerCfgPath, b, 0o600)
@@ -202,6 +215,20 @@ func saveInstallerCfg(opts *steps.Opts) {
 
 // loadInstallerSecrets — secret и пароль БД из сохранённого installer.cfg.
 // Нужны как fallback, когда config.json потерян, а БД/роль ещё живы.
+func loadInstallerRegistryPass() string {
+	b, err := os.ReadFile(installerCfgPath)
+	if err != nil {
+		return ""
+	}
+	var cfg struct {
+		RegistryPass string
+	}
+	if json.Unmarshal(b, &cfg) != nil {
+		return ""
+	}
+	return cfg.RegistryPass
+}
+
 func loadInstallerSecrets() (secret, dbPass string) {
 	b, err := os.ReadFile(installerCfgPath)
 	if err != nil {
@@ -235,11 +262,11 @@ func loadInstallerCfg(explicit map[string]bool) map[string]string {
 		"APIURL": "api-url", "GUI": "gui", "GUIApp": "gui-app",
 		"GUIDomain": "gui-domain", "GUITLS": "gui-tls", "Standalone": "standalone",
 		"BaseDomain": "base-domain", "RepoPackages": "repo-packages",
-		"ForceCompat": "force-compatibility", "DevMode": "dev-mode",
+		"ForceCompat": "force-compatibility", "InternalCertificates": "internal-certificates",
 		"DBName": "db-name", "DBUser": "db-user", "InstallDir": "dir",
 		"NodeRootPass": "node-root-password", "Swap": "swap", "HostIP": "host-ip",
 		"NetworkMode": "network-mode", "NetworkPool": "network-pool",
-		"NodeSubnetPrefix": "node-subnet-prefix",
+		"NodeSubnetPrefix":  "node-subnet-prefix",
 		"CatalogURL":        "catalog-url",
 		"CatalogServiceKey": "catalog-service-key",
 	}
@@ -408,40 +435,40 @@ func existingInstallPrompt(baseDomain, guiDomain, apiURL string) string {
 
 func main() {
 	var (
-		coreRef      = flag.String("core-ref", envOr("MEGAPOLOS_CORE_REF", "main"), "ветка/тег/sha megapolos-core")
-		guiRef       = flag.String("gui-ref", envOr("MEGAPOLOS_GUI_REF", "main"), "ветка/тег/sha megapolos-gui")
-		source       = flag.String("source", envOr("MEGAPOLOS_SOURCE", "auto"), "bundle | gitlab | local | auto | <URL или путь к репо>")
-		sourceCustom = flag.String("source-custom", envOr("MEGAPOLOS_SOURCE_CUSTOM", ""), "URL/путь источника при --source custom (или впиши прямо в --source)")
-		apiURL       = flag.String("api-url", envOr("MEGAPOLOS_API_URL", ""), "URL API для GUI (пусто = http://<lan-ip>:5100)")
-		catalogURL   = flag.String("catalog-url", envOr("MEGAPOLOS_CATALOG_URL", steps.DefaultCatalogURL), "адрес каталога приложений (megapolos-catalog), пишется в config.json ядра")
-		catalogKey   = flag.String("catalog-service-key", envOr("MEGAPOLOS_CATALOG_SERVICE_KEY", ""), "сервисный ключ каталога (SERVICE_KEY в .env каталога)")
-		guiOn        = flag.Bool("gui", envOr("MEGAPOLOS_GUI", "true") != "false", "ставить GUI на эту машину (nginx :8080)")
-		guiApp       = flag.Bool("gui-app", envOr("MEGAPOLOS_GUI_APP", "false") == "true", "GUI как приложение платформы (домен+серты), а не статический nginx")
-		guiDomain    = flag.String("gui-domain", envOr("MEGAPOLOS_GUI_DOMAIN", ""), "домен GUI-приложения (пусто = gui.<base-domain>)")
-		guiTLS       = flag.Bool("gui-tls", envOr("MEGAPOLOS_GUI_TLS", "true") != "false", "HTTPS для GUI (серт Megapolos Root CA, :4443)")
-		standalone   = flag.Bool("standalone", envOr("MEGAPOLOS_STANDALONE", "false") == "true", "независимый деплой: 1 нода, GUI-app, домены из base-domain, прод-режим")
-		wipe         = flag.Bool("wipe", envOr("MEGAPOLOS_WIPE", "false") == "true", "очистить предыдущую установку перед стартом")
-		resetDB      = flag.Bool("reset-db", envOr("MEGAPOLOS_RESET_DB", "false") == "true", "сбросить БД при wipe (dropdb + dropuser + пересоздать)")
-		repoPackages = flag.Bool("repo-packages", envOr("MEGAPOLOS_REPO_PACKAGES", "false") == "true", "пакеты из репозиториев (без bundle-debs)")
-		forceCompat  = flag.Bool("force-compatibility", envOr("MEGAPOLOS_FORCE_COMPAT", "false") == "true", "пропустить проверку совместимости бандла")
-		devMode      = flag.Bool("dev-mode", envBool("MEGAPOLOS_DEV_MODE", true), "devMode (все контейнеры на localhost)")
-		debug        = flag.Bool("debug", envBool("MEGAPOLOS_DEBUG", false), "debug-логи ядра")
-		dbName       = flag.String("db-name", envOr("MEGAPOLOS_DB_NAME", "megapolos"), "имя БД")
-		dbUser       = flag.String("db-user", envOr("MEGAPOLOS_DB_USER", "megapolos"), "пользователь БД")
-		dir          = flag.String("dir", envOr("MEGAPOLOS_DIR", "/opt/megapolos"), "каталог установки")
-		bundle       = flag.String("bundle", envOr("MEGAPOLOS_BUNDLE_DIR", ""), "каталог оффлайн-бандла (пусто = автопоиск)")
-		selfNode     = flag.String("self-node", envOr("MEGAPOLOS_ADD_SELF_NODE", "auto"), "true/false/auto: добавить этот хост как ноду")
-		nodePass     = flag.String("node-root-password", envOr("MEGAPOLOS_NODE_ROOT_PASSWORD", "megapolos"), "пароль root для SSH себя-ноды")
-		baseDomain   = flag.String("base-domain", envOr("MEGAPOLOS_BASE_DOMAIN", "megapolos.local"), "базовый домен инстансов (пусто = не создавать)")
-		zoneLocal    = flag.Bool("zone-local-network", envBool("MEGAPOLOS_ZONE_LOCAL_NETWORK", true), "default-зона: поддерживает локальную сеть")
-		zoneGlobal   = flag.Bool("zone-global-network", envBool("MEGAPOLOS_ZONE_GLOBAL_NETWORK", true), "default-зона: поддерживает глобальную сеть")
-		zoneVpn      = flag.Bool("zone-vpn", envBool("MEGAPOLOS_ZONE_VPN", true), "default-зона: поддерживает VPN")
-		swapMode     = flag.String("swap", envOr("MEGAPOLOS_SWAP", "auto"), "swap: auto (только при RAM<8G) | force | skip")
-		networkMode  = flag.String("network-mode", envOr("MEGAPOLOS_NETWORK_MODE", "native"), "рантайм сети: native (без Docker Swarm, целевая модель) | swarm")
+		coreRef       = flag.String("core-ref", envOr("MEGAPOLOS_CORE_REF", "main"), "ветка/тег/sha megapolos-core")
+		guiRef        = flag.String("gui-ref", envOr("MEGAPOLOS_GUI_REF", "main"), "ветка/тег/sha megapolos-gui")
+		source        = flag.String("source", envOr("MEGAPOLOS_SOURCE", "auto"), "bundle | gitlab | local | auto | <URL или путь к репо>")
+		sourceCustom  = flag.String("source-custom", envOr("MEGAPOLOS_SOURCE_CUSTOM", ""), "URL/путь источника при --source custom (или впиши прямо в --source)")
+		apiURL        = flag.String("api-url", envOr("MEGAPOLOS_API_URL", ""), "URL API для GUI (пусто = http://<lan-ip>:5100)")
+		catalogURL    = flag.String("catalog-url", envOr("MEGAPOLOS_CATALOG_URL", steps.DefaultCatalogURL), "адрес каталога приложений (megapolos-catalog), пишется в config.json ядра")
+		catalogKey    = flag.String("catalog-service-key", envOr("MEGAPOLOS_CATALOG_SERVICE_KEY", ""), "сервисный ключ каталога (SERVICE_KEY в .env каталога)")
+		guiOn         = flag.Bool("gui", envOr("MEGAPOLOS_GUI", "true") != "false", "ставить GUI на эту машину (nginx :8080)")
+		guiApp        = flag.Bool("gui-app", envOr("MEGAPOLOS_GUI_APP", "false") == "true", "GUI как приложение платформы (домен+серты), а не статический nginx")
+		guiDomain     = flag.String("gui-domain", envOr("MEGAPOLOS_GUI_DOMAIN", ""), "домен GUI-приложения (пусто = gui.<base-domain>)")
+		guiTLS        = flag.Bool("gui-tls", envOr("MEGAPOLOS_GUI_TLS", "true") != "false", "HTTPS для GUI (серт Megapolos Root CA, :4443)")
+		standalone    = flag.Bool("standalone", envOr("MEGAPOLOS_STANDALONE", "false") == "true", "независимый деплой: 1 нода, GUI-app, домены из base-domain, прод-режим")
+		wipe          = flag.Bool("wipe", envOr("MEGAPOLOS_WIPE", "false") == "true", "очистить предыдущую установку перед стартом")
+		resetDB       = flag.Bool("reset-db", envOr("MEGAPOLOS_RESET_DB", "false") == "true", "сбросить БД при wipe (dropdb + dropuser + пересоздать)")
+		repoPackages  = flag.Bool("repo-packages", envOr("MEGAPOLOS_REPO_PACKAGES", "false") == "true", "пакеты из репозиториев (без bundle-debs)")
+		forceCompat   = flag.Bool("force-compatibility", envOr("MEGAPOLOS_FORCE_COMPAT", "false") == "true", "пропустить проверку совместимости бандла")
+		internalCerts = flag.Bool("internal-certificates", envBool("MEGAPOLOS_INTERNAL_CERTIFICATES", false), "выпускать внутренние сертификаты (Megapolos CA) для всех доменов; по умолчанию публичные — Let's Encrypt")
+		debug         = flag.Bool("debug", envBool("MEGAPOLOS_DEBUG", false), "debug-логи ядра")
+		dbName        = flag.String("db-name", envOr("MEGAPOLOS_DB_NAME", "megapolos"), "имя БД")
+		dbUser        = flag.String("db-user", envOr("MEGAPOLOS_DB_USER", "megapolos"), "пользователь БД")
+		dir           = flag.String("dir", envOr("MEGAPOLOS_DIR", "/opt/megapolos"), "каталог установки")
+		bundle        = flag.String("bundle", envOr("MEGAPOLOS_BUNDLE_DIR", ""), "каталог оффлайн-бандла (пусто = автопоиск)")
+		selfNode      = flag.String("self-node", envOr("MEGAPOLOS_ADD_SELF_NODE", "auto"), "true/false/auto: добавить этот хост как ноду")
+		nodePass      = flag.String("node-root-password", envOr("MEGAPOLOS_NODE_ROOT_PASSWORD", ""), "пароль root для SSH себя-ноды (пусто = сгенерировать случайный)")
+		baseDomain    = flag.String("base-domain", envOr("MEGAPOLOS_BASE_DOMAIN", "megapolos.local"), "базовый домен инстансов (пусто = не создавать)")
+		zoneLocal     = flag.Bool("zone-local-network", envBool("MEGAPOLOS_ZONE_LOCAL_NETWORK", true), "default-зона: поддерживает локальную сеть")
+		zoneGlobal    = flag.Bool("zone-global-network", envBool("MEGAPOLOS_ZONE_GLOBAL_NETWORK", true), "default-зона: поддерживает глобальную сеть")
+		zoneVpn       = flag.Bool("zone-vpn", envBool("MEGAPOLOS_ZONE_VPN", true), "default-зона: поддерживает VPN")
+		swapMode      = flag.String("swap", envOr("MEGAPOLOS_SWAP", "auto"), "swap: auto (только при RAM<8G) | force | skip")
+		networkMode   = flag.String("network-mode", envOr("MEGAPOLOS_NETWORK_MODE", "native"), "рантайм сети: native (без Docker Swarm, целевая модель) | swarm")
 		// F7: пример пула не должен быть диапазоном, типичным для LAN облачных ВМ
 		// (172.30.0.0/16) — иначе установка по подсказке приводит к конфликту H11
 		// (см. md/megapolos-node-update.md).
-		networkPool = flag.String("network-pool", envOr("MEGAPOLOS_NETWORK_POOL", ""), "F1: пул подсетей нод кластера (напр. 10.99.0.0/16; пусто = одна нода); не должен пересекаться с LAN-сетями нод")
+		networkPool  = flag.String("network-pool", envOr("MEGAPOLOS_NETWORK_POOL", ""), "F1: пул подсетей нод кластера (напр. 10.99.0.0/16; пусто = одна нода); не должен пересекаться с LAN-сетями нод")
 		subnetPrefix = flag.Int("node-subnet-prefix", envInt("MEGAPOLOS_NODE_SUBNET_PREFIX", 24), "F1: префикс подсети на ноду из network-pool")
 		jobs         = flag.Int("jobs", 2, "максимум параллельных шагов (1 = строго последовательно)")
 		yes          = flag.Bool("yes", false, "принять все значения по умолчанию")
@@ -517,8 +544,8 @@ func main() {
 		if v, ok := cfg["force-compatibility"]; ok {
 			*forceCompat = v != "false"
 		}
-		if v, ok := cfg["dev-mode"]; ok {
-			*devMode = v != "false"
+		if v, ok := cfg["internal-certificates"]; ok {
+			*internalCerts = v != "false"
 		}
 		fmt.Fprintf(os.Stderr, "[INFO] применён сохранённый конфиг: %s\n", installerCfgPath)
 	}
@@ -638,7 +665,7 @@ func main() {
 			*guiDomain, *dbName, *dbUser, *dir, *bundle, *selfNode, "***", *baseDomain, *swapMode, *hostIP,
 			*networkMode, *networkPool, strconv.Itoa(*subnetPrefix),
 			*guiOn, *guiApp, *guiTLS, *standalone, *wipe, *resetDB, *repoPackages, *forceCompat,
-			*devMode, *debug, *yes, *noTUI))
+			*internalCerts, *debug, *yes, *noTUI))
 		return
 	}
 	if *doctor {
@@ -734,7 +761,7 @@ func main() {
 	// В QEMU user-net гостевой IP (10.0.2.15) с хоста недоступен — только проброс.
 	apiURLVal := *apiURL
 	if apiURLVal == "" && !*standalone && !*guiApp {
-		// автодетект ТОЛЬКО для devMode/локальной отладки;
+		// автодетект ТОЛЬКО для внутренних сертификатов/локальной отладки;
 		// в standalone/gui-app bootstrap сам вычислит HTTPS URL
 		switch {
 		case vmEnv["NET"] != "bridge" && vmEnv["API_PORT"] != "":
@@ -745,7 +772,11 @@ func main() {
 			apiURLVal = "http://localhost:5100"
 		}
 	}
-	secret, dbPass := existingConfig(filepath.Join(*dir, "megapolos-core"))
+	secret, dbPass, registryPass := existingConfig(filepath.Join(*dir, "megapolos-core"))
+	// Явный env имеет приоритет над сохранённым/сгенерированным паролем.
+	if v := strings.TrimSpace(os.Getenv("MEGAPOLOS_REGISTRY_PASSWORD")); v != "" {
+		registryPass = v
+	}
 	// Recovery без wipe: config.json мог быть потерян (удалили каталог), но
 	// БД/роль живы. Берём секреты из installer.cfg, иначе новый пароль роли
 	// не совпадёт с БД → 28P01. При --wipe БД пересоздаётся — можно свежие.
@@ -765,6 +796,24 @@ func main() {
 	if dbPass == "" {
 		dbPass = randomHex(16)
 	}
+	if registryPass == "" && !*wipe {
+		registryPass = loadInstallerRegistryPass()
+	}
+	if registryPass == "" {
+		// 48 hex-символов: без дефолтного megapolos и достаточно длинный для push.
+		registryPass = randomHex(24)
+	}
+	// Root-пароль себя-ноды: явный флаг/env имеет приоритет, сохранённый
+	// installer.cfg — следующий, иначе генерируем случайный. Дефолт
+	// megapolos больше не используется.
+	if strings.TrimSpace(*nodePass) == "" {
+		*nodePass = randomHex(16)
+	}
+	// Пишем секреты сразу: даже если установка упадёт после смены пароля,
+	// администратор сможет найти актуальное значение.
+	selfNodeEnabled := !strings.EqualFold(*selfNode, "false") && *selfNode != "no" && *selfNode != "0"
+	writeSecretFile("/root/megapolos-node-root-password.txt", *nodePass, selfNodeEnabled)
+	writeSecretFile("/root/megapolos-registry-password.txt", registryPass, true)
 
 	guiDomainVal := *guiDomain
 	if guiDomainVal == "" && *guiApp {
@@ -772,51 +821,52 @@ func main() {
 	}
 
 	opts := &steps.Opts{
-		GitBase:           gitBase,
-		Source:            *source,
-		CoreRef:           *coreRef,
-		GUIRef:            *guiRef,
-		APIURL:            apiURLVal,
-		CatalogURL:        strings.TrimSpace(*catalogURL),
-		CatalogServiceKey: strings.TrimSpace(*catalogKey),
-		DevMode:           *devMode,
-		Debug:             *debug,
-		DBName:            *dbName,
-		DBUser:            *dbUser,
-		DBPass:            dbPass,
-		Secret:            secret,
-		InstallDir:        *dir,
-		BundleDir:         bundleDir,
-		AptProxy:          aptProxy,
-		NpmRegistry:       npmRegistry,
-		NodeRootPassword:  *nodePass,
-		BaseDomain:        *baseDomain,
-		ZoneLocalNetwork:  *zoneLocal,
-		ZoneGlobalNetwork: *zoneGlobal,
-		ZoneVpn:           *zoneVpn,
-		GUI:               *guiOn || *guiApp,
-		GUIApp:            *guiApp,
-		GUIDomain:         guiDomainVal,
-		GUITLS:            *guiTLS,
-		Standalone:        *standalone,
-		Wipe:              *wipe,
-		ResetDB:           *resetDB,
-		RepoPackages:      *repoPackages,
-		ForceCompat:       *forceCompat,
-		LANIP:             lanIP,
-		Swap:              *swapMode,
-		SvcUser:           "megapolos",
-		HostIP:            hostIPVal,
-		NetworkMode:       *networkMode,
-		NetworkPool:       *networkPool,
-		NodeSubnetPrefix:  *subnetPrefix,
-		SrcKind:           src.Kind,
-		SrcHuman:          src.Human,
-		Hostname:          hostname,
-		NodeMajor:         18,
-		PgMajor:           16,
-		Resume:            *resume,
-		RetryStage:        *retryStage,
+		GitBase:              gitBase,
+		Source:               *source,
+		CoreRef:              *coreRef,
+		GUIRef:               *guiRef,
+		APIURL:               apiURLVal,
+		CatalogURL:           strings.TrimSpace(*catalogURL),
+		CatalogServiceKey:    strings.TrimSpace(*catalogKey),
+		InternalCertificates: *internalCerts,
+		Debug:                *debug,
+		DBName:               *dbName,
+		DBUser:               *dbUser,
+		DBPass:               dbPass,
+		Secret:               secret,
+		RegistryPassword:     registryPass,
+		InstallDir:           *dir,
+		BundleDir:            bundleDir,
+		AptProxy:             aptProxy,
+		NpmRegistry:          npmRegistry,
+		NodeRootPassword:     *nodePass,
+		BaseDomain:           *baseDomain,
+		ZoneLocalNetwork:     *zoneLocal,
+		ZoneGlobalNetwork:    *zoneGlobal,
+		ZoneVpn:              *zoneVpn,
+		GUI:                  *guiOn || *guiApp,
+		GUIApp:               *guiApp,
+		GUIDomain:            guiDomainVal,
+		GUITLS:               *guiTLS,
+		Standalone:           *standalone,
+		Wipe:                 *wipe,
+		ResetDB:              *resetDB,
+		RepoPackages:         *repoPackages,
+		ForceCompat:          *forceCompat,
+		LANIP:                lanIP,
+		Swap:                 *swapMode,
+		SvcUser:              "megapolos",
+		HostIP:               hostIPVal,
+		NetworkMode:          *networkMode,
+		NetworkPool:          *networkPool,
+		NodeSubnetPrefix:     *subnetPrefix,
+		SrcKind:              src.Kind,
+		SrcHuman:             src.Human,
+		Hostname:             hostname,
+		NodeMajor:            18,
+		PgMajor:              16,
+		Resume:               *resume,
+		RetryStage:           *retryStage,
 	}
 	// hostfwd-порты имеют смысл только в user-net (в bridge VM доступна по LAN-IP)
 	if vmEnv["NET"] != "bridge" {
@@ -834,19 +884,17 @@ func main() {
 	}
 	if opts.Standalone {
 		// Независимый деплой: 1 нода, GUI как приложение платформы,
-		// домены — из base-domain, self-signed CA (devMode=true, certbot не нужен).
+		// домены — из base-domain. Внутренние сертификаты включаются только
+		// явно (--internal-certificates); для local-only стенда они и так
+		// выбираются по isPublic=false.
 		// Но явный --gui=false / --gui-app=false (например, слабая машина) важнее.
 		if !explicit["gui"] && !explicit["gui-app"] {
 			opts.GUI = true
 			opts.GUIApp = true
 		}
 		opts.AddSelfNode = true
-		opts.DevMode = true
 		if opts.BaseDomain != "" {
 			opts.GUIDomain = "gui." + opts.BaseDomain
-			if opts.APIURL == "" {
-				opts.APIURL = "https://" + opts.BaseDomain + ":5104"
-			}
 		}
 	}
 
@@ -895,6 +943,10 @@ func main() {
 	}
 	// Сохраняем конфиг для --resume / повторных curl|bash.
 	saveInstallerCfg(opts)
+	// Сгенерированные секреты нужны администратору: root — для SSH,
+	// registry — для docker login и диагностики.
+	writeSecretFile("/root/megapolos-node-root-password.txt", opts.NodeRootPassword, opts.AddSelfNode)
+	writeSecretFile("/root/megapolos-registry-password.txt", opts.RegistryPassword, true)
 	fmt.Println("\n==> ГОТОВО")
 	ip := opts.LANIP
 	if ip == "" {
@@ -940,11 +992,14 @@ func main() {
 	}
 	if opts.AddSelfNode {
 		fmt.Printf("  Нода:   %s → 127.0.0.1 (root)\n", hostname)
+		fmt.Printf("  Root-пароль ноды: %s\n", opts.NodeRootPassword)
+		fmt.Println("          (также /root/megapolos-node-root-password.txt)")
 	}
+	fmt.Println("  Registry-пароль: /root/megapolos-registry-password.txt")
 	fmt.Println("  Логи:   journalctl -u megapolos-core -f")
 }
 
-func buildCommandLine(coreRef, guiRef, source, sourceCustom, apiURL, catalogURL, catalogKey, guiDomain, dbName, dbUser, dir, bundle, selfNode, nodePass, baseDomain, swapMode, hostIP, networkMode, networkPool, subnetPrefix string, guiOn, guiApp, guiTLS, standalone, wipe, resetDB, repoPackages, forceCompat, devMode, debug, yes, noTUI bool) string {
+func buildCommandLine(coreRef, guiRef, source, sourceCustom, apiURL, catalogURL, catalogKey, guiDomain, dbName, dbUser, dir, bundle, selfNode, nodePass, baseDomain, swapMode, hostIP, networkMode, networkPool, subnetPrefix string, guiOn, guiApp, guiTLS, standalone, wipe, resetDB, repoPackages, forceCompat, internalCerts, debug, yes, noTUI bool) string {
 	var args []string
 	add := func(name, val string) {
 		if val == "" || val == "false" {
@@ -993,7 +1048,7 @@ func buildCommandLine(coreRef, guiRef, source, sourceCustom, apiURL, catalogURL,
 	addb("reset-db", resetDB)
 	addb("repo-packages", repoPackages)
 	addb("force-compatibility", forceCompat)
-	addb("dev-mode", devMode)
+	addb("internal-certificates", internalCerts)
 	addb("debug", debug)
 	if dbName != "megapolos" {
 		add("db-name", dbName)
@@ -1010,7 +1065,7 @@ func buildCommandLine(coreRef, guiRef, source, sourceCustom, apiURL, catalogURL,
 	if selfNode != "auto" {
 		add("self-node", selfNode)
 	}
-	if nodePass != "megapolos" {
+	if nodePass != "" {
 		add("node-root-password", "***")
 	}
 	if baseDomain != "megapolos.local" {

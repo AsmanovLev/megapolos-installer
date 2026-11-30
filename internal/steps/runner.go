@@ -48,13 +48,16 @@ type Event struct {
 
 // Opts — все параметры установки (заполняются из флагов/env/TUI).
 type Opts struct {
-	GitBase          string // резолвнутый базовый URL/путь репозиториев
-	CoreRef, GUIRef  string // ветка/тег/sha
-	APIURL           string
-	DevMode, Debug   bool
-	DBName, DBUser   string
-	DBPass           string // preflight: из существующего config.json или свежий
-	Secret           string // preflight: из существующего config.json или свежий
+	GitBase                     string // резолвнутый базовый URL/путь репозиториев
+	CoreRef, GUIRef             string // ветка/тег/sha
+	APIURL                      string
+	InternalCertificates, Debug bool
+	DBName, DBUser              string
+	DBPass                      string // preflight: из существующего config.json или свежий
+	Secret                      string // preflight: из существующего config.json или свежий
+	// RegistryPassword — пароль default-registry. Генерируется установщиком
+	// или берётся из существующей установки; дефолт megapolos не используется.
+	RegistryPassword string
 	InstallDir       string
 	BundleDir        string // пусто = нет бандла
 	// CatalogURL — адрес каталога приложений (megapolos-catalog), пишется в
@@ -71,25 +74,25 @@ type Opts struct {
 	ZoneLocalNetwork  bool       // default-зона: локальная сеть
 	ZoneGlobalNetwork bool       // default-зона: глобальная сеть
 	ZoneVpn           bool       // default-зона: VPN
-	SrcKind          SourceKind // разрешённый источник (ResolveSource)
-	SrcHuman         string     // человекочитаемый вердикт источника
-	Source           string     //原始 --source 标志值 (auto|bundle|gitlab|local|custom)
-	GUI              bool       // ставить и обслуживать GUI (static — nginx :80, или app — платформа)
-	GUIApp           bool       // GUI как приложение платформы (install.ts), а не статический nginx
-	GUIDomain        string     // домен GUI-приложения (app-режим; дефолт gui.<BaseDomain>)
-	GUITLS           bool       // HTTPS для GUI (серт Megapolos Root CA, :443)
-	Standalone       bool       // независимый деплой: 1 нода, GUI-app, домены из BaseDomain
-	Wipe             bool       // очистить предыдущую установку перед стартом
-	ResetDB          bool       // сбросить БД при wipe (dropdb + dropuser + пересоздать)
-	RepoPackages     bool       // пакеты из репозиториев (без bundle-debs)
-	ForceCompat      bool       // пропустить проверку совместимости бандла
-	LANIP            string     // внешний IPv4 машины (для дефолтов и сводки)
-	VMGUIPort        string     // hostfwd-порт GUI (QEMU, из /etc/megapolos-vm.env)
-	VMGUITLSPort     string     // hostfwd-порт GUI HTTPS
-	VMAPIPort        string     // hostfwd-порт API
-	Swap             string     // auto|force|skip: auto = создавать только при RAM < 8G
-	SvcUser          string
-	HostIP           string
+	SrcKind           SourceKind // разрешённый источник (ResolveSource)
+	SrcHuman          string     // человекочитаемый вердикт источника
+	Source            string     //原始 --source 标志值 (auto|bundle|gitlab|local|custom)
+	GUI               bool       // ставить и обслуживать GUI (static — nginx :80, или app — платформа)
+	GUIApp            bool       // GUI как приложение платформы (install.ts), а не статический nginx
+	GUIDomain         string     // домен GUI-приложения (app-режим; дефолт gui.<BaseDomain>)
+	GUITLS            bool       // HTTPS для GUI (серт Megapolos Root CA, :443)
+	Standalone        bool       // независимый деплой: 1 нода, GUI-app, домены из BaseDomain
+	Wipe              bool       // очистить предыдущую установку перед стартом
+	ResetDB           bool       // сбросить БД при wipe (dropdb + dropuser + пересоздать)
+	RepoPackages      bool       // пакеты из репозиториев (без bundle-debs)
+	ForceCompat       bool       // пропустить проверку совместимости бандла
+	LANIP             string     // внешний IPv4 машины (для дефолтов и сводки)
+	VMGUIPort         string     // hostfwd-порт GUI (QEMU, из /etc/megapolos-vm.env)
+	VMGUITLSPort      string     // hostfwd-порт GUI HTTPS
+	VMAPIPort         string     // hostfwd-порт API
+	Swap              string     // auto|force|skip: auto = создавать только при RAM < 8G
+	SvcUser           string
+	HostIP            string
 	// NetworkMode — рантайм сети ядра: "native" (без Docker Swarm, целевая
 	// модель) | "swarm" (обратная совместимость). В native установщик НЕ
 	// выполняет `docker swarm init` и пробрасывает режим/пул в ядро.
@@ -150,7 +153,7 @@ func (o *Opts) ReproductionCommand() string {
 	addb("reset-db", o.ResetDB)
 	addb("repo-packages", o.RepoPackages)
 	addb("force-compatibility", o.ForceCompat)
-	addb("dev-mode", o.DevMode)
+	addb("internal-certificates", o.InternalCertificates)
 	addb("debug", o.Debug)
 	if o.DBName != "megapolos" {
 		add("db-name", o.DBName)
@@ -172,7 +175,7 @@ func (o *Opts) ReproductionCommand() string {
 		add("bundle", o.BundleDir)
 	}
 	addb("self-node", o.AddSelfNode)
-	if o.NodeRootPassword != "" && o.NodeRootPassword != "megapolos" {
+	if o.NodeRootPassword != "" {
 		add("node-root-password", "***")
 	}
 	if o.BaseDomain != "" && o.BaseDomain != "megapolos.local" {

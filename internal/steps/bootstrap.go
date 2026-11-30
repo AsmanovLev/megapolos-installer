@@ -306,7 +306,7 @@ func ensureNode(c *Ctx, w io.Writer, zoneID string) (string, error) {
 
 // ensureRegistry — дефолтный docker registry (local/global host, megapolos/megapolos).
 func ensureRegistry(c *Ctx, w io.Writer, nodeID string) error {
-	data, err := gql(c, w, "{ getAllDockerRegistry { id name isDefault } }", nil)
+	data, err := gql(c, w, "{ getAllDockerRegistry { id name isDefault user password } }", nil)
 	if err != nil {
 		return err
 	}
@@ -314,6 +314,7 @@ func ensureRegistry(c *Ctx, w io.Writer, nodeID string) error {
 		GetAllDockerRegistry []struct {
 			Name      string `json:"name"`
 			IsDefault bool   `json:"isDefault"`
+			Password  string `json:"password"`
 		} `json:"getAllDockerRegistry"`
 	}
 	if err := json.Unmarshal(data, &parsed); err != nil {
@@ -321,6 +322,12 @@ func ensureRegistry(c *Ctx, w io.Writer, nodeID string) error {
 	}
 	for _, r := range parsed.GetAllDockerRegistry {
 		if r.IsDefault {
+			// Не перезаписываем пароль существующего registry: конфиг ядра
+			// должен совпадать с БД и фактическим htpasswd.
+			if r.Password != "" && r.Password != c.O.RegistryPassword {
+				c.O.RegistryPassword = r.Password
+				fmt.Fprintln(w, "registry уже существует — использую его текущий пароль")
+			}
 			return nil
 		}
 	}
@@ -332,10 +339,13 @@ func ensureRegistry(c *Ctx, w io.Writer, nodeID string) error {
 	// сущности Domain (docker_registry.local_domain_id/global_domain_id).
 	// Строковые host-поля здесь не задаём: иначе в БД появятся имена, не
 	// связанные с иерархией доменов.
+	if c.O.RegistryPassword == "" {
+		return fmt.Errorf("registry: пустой пароль (должен генерироваться установщиком)")
+	}
 	_, err = gql(c, w, "mutation($values: DockerRegistryInput!) { createDockerRegistry(values: $values) { id } }",
 		map[string]any{"values": map[string]any{
 			"name": "default", "port": 443, "node": nodeID,
-			"user": "megapolos", "password": "megapolos", "isDefault": true,
+			"user": "megapolos", "password": c.O.RegistryPassword, "isDefault": true,
 		}})
 	if err != nil {
 		return fmt.Errorf("createDockerRegistry: %w", err)
@@ -544,6 +554,31 @@ func dbmsChain(c *Ctx, w io.Writer) error {
 
 // deployGUIApp — GUI как приложение платформы (app-режим):
 // repo → installApp → image → build → configuration → version → instance → swarm update.
+// clusterApiURL — системный API-домен из ClusterSettings (global → local).
+// Пустая строка, если настройки/домены ещё не созданы.
+func clusterApiURL(c *Ctx, w io.Writer) string {
+	data, err := gql(c, w, "{ getClusterSettings { localApiDomain { name } globalApiDomain { name } } }", nil)
+	if err != nil {
+		return ""
+	}
+	var parsed struct {
+		GetClusterSettings *struct {
+			LocalApiDomain  *struct{ Name string } `json:"localApiDomain"`
+			GlobalApiDomain *struct{ Name string } `json:"globalApiDomain"`
+		} `json:"getClusterSettings"`
+	}
+	if err := json.Unmarshal(data, &parsed); err != nil || parsed.GetClusterSettings == nil {
+		return ""
+	}
+	if parsed.GetClusterSettings.GlobalApiDomain != nil && parsed.GetClusterSettings.GlobalApiDomain.Name != "" {
+		return "https://" + parsed.GetClusterSettings.GlobalApiDomain.Name
+	}
+	if parsed.GetClusterSettings.LocalApiDomain != nil && parsed.GetClusterSettings.LocalApiDomain.Name != "" {
+		return "https://" + parsed.GetClusterSettings.LocalApiDomain.Name
+	}
+	return ""
+}
+
 func deployGUIApp(c *Ctx, w io.Writer, nodeID string) error {
 	const appName = "megapolos-gui"
 
@@ -726,16 +761,18 @@ built:
 		return err
 	}
 
-	// API для браузера: явно заданный --api-url имеет приоритет; иначе в devMode —
-	// api.megapolos.localhost (виртхост ноды на :443), в проде — <BaseDomain>:5104
-	// (nginx.core.prod.template слушает 5104 ssl, на 443 api-виртхоста нет).
+	// API для браузера: явно заданный --api-url имеет приоритет. Иначе берём
+	// системный api-домен из ClusterSettings (global → local), который создаёт
+	// ensureClusterDomains; fallback — https://<baseDomain>:5104.
 	apiURL := c.O.APIURL
 	if apiURL == "" {
-		if c.O.DevMode {
-			apiURL = "https://api.megapolos.localhost"
-		} else {
-			apiURL = "https://" + c.O.BaseDomain + ":5104"
-		}
+		apiURL = clusterApiURL(c, w)
+	}
+	if apiURL == "" && c.O.BaseDomain != "" {
+		apiURL = "https://" + c.O.BaseDomain + ":5104"
+	}
+	if apiURL == "" {
+		apiURL = "https://api.megapolos.local"
 	}
 	port := map[string]any{
 		"role": "default", "innerPort": 80, "outerPort": 3000,

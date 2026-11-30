@@ -19,14 +19,15 @@
 #   MEGAPOLOS_CORE_REF    — ветка/тег core (main)
 #   MEGAPOLOS_GUI_REF     — ветка/тег gui (main)
 #   MEGAPOLOS_API_URL     — URL API для GUI (http://localhost:5100)
-#   MEGAPOLOS_DEV_MODE    — true/false (true)
+#   MEGAPOLOS_INTERNAL_CERTIFICATES — true/false (false): внутренние сертификаты вместо LE
 #   MEGAPOLOS_DEBUG       — true/false (false)
 #   MEGAPOLOS_DB_NAME     — имя БД (megapolos)
 #   MEGAPOLOS_DB_USER     — юзер БД (megapolos)
 #   MEGAPOLOS_DIR         — куда ставить (/opt/megapolos)
 #   MEGAPOLOS_BUNDLE_DIR  — каталог оффлайн-бандла (debs/, npm-cache.tar.gz, repos/)
 #   MEGAPOLOS_ADD_SELF_NODE   — true/false/auto: добавить этот хост как ноду (auto)
-#   MEGAPOLOS_NODE_ROOT_PASSWORD — пароль root для SSH себя-ноды (megapolos)
+#   MEGAPOLOS_NODE_ROOT_PASSWORD — пароль root для SSH себя-ноды
+#                                  (пусто = сгенерировать случайный)
 #   MEGAPOLOS_CATALOG_URL — адрес каталога приложений (https://catalog.megapolos.net)
 #   MEGAPOLOS_CATALOG_SERVICE_KEY — сервисный ключ каталога (SERVICE_KEY в .env каталога)
 #   MEGAPOLOS_INTERACTIVE — 0 отключает вопросы
@@ -40,7 +41,7 @@ GIT_BASE="${MEGAPOLOS_GIT_BASE:-auto}"
 CORE_REF="${MEGAPOLOS_CORE_REF:-main}"
 GUI_REF="${MEGAPOLOS_GUI_REF:-main}"
 API_URL="${MEGAPOLOS_API_URL:-http://localhost:5100}"
-DEV_MODE="${MEGAPOLOS_DEV_MODE:-true}"
+INTERNAL_CERTS="${MEGAPOLOS_INTERNAL_CERTIFICATES:-false}"
 DEBUG="${MEGAPOLOS_DEBUG:-false}"
 DB_NAME="${MEGAPOLOS_DB_NAME:-megapolos}"
 DB_USER="${MEGAPOLOS_DB_USER:-megapolos}"
@@ -56,7 +57,10 @@ if [ -z "$BUNDLE_DIR" ]; then
 fi
 SVC_USER=megapolos
 ADD_SELF_NODE="${MEGAPOLOS_ADD_SELF_NODE:-auto}"   # true/false/auto
-NODE_ROOT_PASSWORD="${MEGAPOLOS_NODE_ROOT_PASSWORD:-megapolos}"
+NODE_ROOT_PASSWORD="${MEGAPOLOS_NODE_ROOT_PASSWORD:-}"
+if [ -z "$NODE_ROOT_PASSWORD" ]; then
+  NODE_ROOT_PASSWORD="$(openssl rand -hex 16 2>/dev/null || head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+fi
 HOST_IP=10.0.2.2
 LOCAL_GIT_BASE="http://$HOST_IP:8000"
 GITLAB_BASE="https://gitlab.com/megapolos"
@@ -170,7 +174,7 @@ if [ "$HAVE_TTY" -eq 1 ]; then
   CORE_REF="$(ui_ask "Ветка/тег megapolos-core" "$CORE_REF")"
   GUI_REF="$(ui_ask "Ветка/тег megapolos-gui" "$GUI_REF")"
   API_URL="$(ui_ask "URL API для GUI (домен)" "$API_URL")"
-  DEV_MODE="$(ui_yesno "devMode (все контейнеры на localhost)" "$([ "$DEV_MODE" = true ] && echo yes || echo no)")"
+  INTERNAL_CERTS="$(ui_yesno "Внутренние сертификаты (Megapolos CA вместо Let's Encrypt)" "$([ "$INTERNAL_CERTS" = true ] && echo yes || echo no)")"
   DEBUG="$(ui_yesno "debug-логи" "$([ "$DEBUG" = true ] && echo yes || echo no)")"
   DB_NAME="$(ui_ask "Имя базы данных" "$DB_NAME")"
   DB_USER="$(ui_ask "Пользователь БД" "$DB_USER")"
@@ -179,7 +183,7 @@ if [ "$HAVE_TTY" -eq 1 ]; then
 core:      $CORE_REF
 gui:       $GUI_REF
 API URL:   $API_URL
-devMode:   $DEV_MODE   debug: $DEBUG
+internal certs: $INTERNAL_CERTS   debug: $DEBUG
 БД:        $DB_NAME (юзер $DB_USER)
 Каталог:   $INSTALL_DIR
 Себя в ноды: $ADD_SELF_NODE
@@ -473,7 +477,7 @@ if [ ! -f "$CORE_DIR/config/config.json" ]; then
   "registryUser": "",
   "registryPassword": "",
   "debug": $DEBUG,
-  "devMode": $DEV_MODE,
+  "useInternalCertificates": $INTERNAL_CERTS,
   "publicSchema": false,
   "allowUnauthorized": false,
   "noRoot": true,
@@ -577,6 +581,8 @@ fi
 if [ "$ADD_SELF_NODE" = "true" ]; then
   log "Шаг 11/11: этот хост как нода megapolos (root@127.0.0.1:22)"
   echo "root:$NODE_ROOT_PASSWORD" | chpasswd
+  printf '%s\n' "$NODE_ROOT_PASSWORD" > /root/megapolos-node-root-password.txt
+  chmod 600 /root/megapolos-node-root-password.txt
   printf 'PermitRootLogin yes\nPasswordAuthentication yes\n' > /etc/ssh/sshd_config.d/60-megapolos-root.conf
   rm -f /etc/ssh/sshd_config.d/50-cloud-init.conf /etc/ssh/sshd_config.d/60-cloudimg-settings.conf
   sshd -t && { systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true; }
