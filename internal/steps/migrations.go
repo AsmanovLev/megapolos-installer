@@ -131,6 +131,44 @@ var migrations = []migration{
 		Sentinel:     colSentinel("catalog", "kind"),
 		ExpectColumn: "catalog.kind",
 	},
+	{
+		// Иерархия доменов и наследуемая публичность. Миграция идемпотентна.
+		Name:         "039-add-hierarchy-and-is_public.sql",
+		Sentinel:     colSentinel("domain", "parent_id"),
+		ExpectColumn: "domain.parent_id",
+	},
+	{
+		// Backfill parent_id для существующих доменов. Скрипт идемпотентен
+		// (UPDATE только строк с parent_id IS NULL), сентинела нет.
+		Name: "040-backfill-domain-parent_id.sql",
+	},
+	{
+		// Несколько портов у контейнера. Таблица может быть создана раньше
+		// через mikro-orm schema:update, поэтому сентинела нет: миграция
+		// обязана выполнить идемпотентный backfill старых outer_port/domain.
+		Name:        "041-add-container-port.sql",
+		ExpectTable: "container_port",
+	},
+	{
+		// Зоны (Zone/Hosting), локальные/глобальные адреса и домены нод,
+		// два корневых домена, видимость registry, поля Certificate.
+		Name:         "042-add-zones-and-local-global-networks.sql",
+		Sentinel:     colSentinel("zone", "supports_local_network"),
+		ExpectTable:  "zone",
+		ExpectColumn: "node.local_address",
+	},
+	{
+		// Backfill зон, корней, legacy host -> address/domain, конфигураций
+		// и registry. Идемпотентна (INSERT/UPDATE ... WHERE NOT EXISTS/NULL).
+		Name: "043-backfill-zones.sql",
+	},
+	{
+		// Системные домены как сущности: api/gui в cluster_settings,
+		// local/global domain у registry. Ссылки на domain.
+		Name:         "044-add-service-domain-links.sql",
+		Sentinel:     colSentinel("cluster_settings", "local_api_domain_id"),
+		ExpectColumn: "cluster_settings.local_api_domain_id",
+	},
 }
 
 // colSentinel — SQL-проверка существования колонки.

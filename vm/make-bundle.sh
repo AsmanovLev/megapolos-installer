@@ -105,7 +105,7 @@ cp "$SRC_WS/megapolos-core/install/newpostgresql.sql" "$BUNDLE/pg/"
 # 001..025 не копируем: они целиком есть в newpostgresql.sql и неидемпотентны,
 # отдельно их выполнять нельзя (реестр migrations.go начинается с 026).
 mkdir -p "$BUNDLE/pg/migrations"
-for f in "$SRC_WS/megapolos-core/install"/02[6-9]-*.sql "$SRC_WS/megapolos-core/install"/03[0-9]-*.sql; do
+for f in "$SRC_WS/megapolos-core/install"/02[6-9]-*.sql "$SRC_WS/megapolos-core/install"/03[0-9]-*.sql "$SRC_WS/megapolos-core/install"/04[0-9]-*.sql; do
   [ -e "$f" ] || continue
   cp "$f" "$BUNDLE/pg/migrations/"
 done

@@ -49,7 +49,7 @@ func TestWizardRendersAndCancels(t *testing.T) {
 	screen := withSimScreen(t)
 	o := &steps.Opts{
 		HostIP: "10.0.2.2", CoreRef: "main", GUIRef: "main",
-		APIURL: "http://localhost:5100", DevMode: true,
+		APIURL: "http://localhost:5100", InternalCertificates: true,
 		DBName: "megapolos", DBUser: "megapolos",
 		AddSelfNode: true, NodeRootPassword: "megapolos",
 	}
@@ -157,7 +157,7 @@ func TestWizardNarrowTerm(t *testing.T) {
 
 	o := &steps.Opts{
 		HostIP: "10.0.2.2", CoreRef: "main", GUIRef: "main",
-		APIURL: "http://localhost:5100", DevMode: true,
+		APIURL: "http://localhost:5100", InternalCertificates: true,
 		DBName: "megapolos", DBUser: "megapolos", BaseDomain: "megapolos.local",
 		AddSelfNode: true, NodeRootPassword: "megapolos",
 	}
@@ -217,7 +217,7 @@ func TestCursorMarkerNavigation(t *testing.T) {
 
 	o := &steps.Opts{
 		HostIP: "10.0.2.2", CoreRef: "main", GUIRef: "main",
-		APIURL: "http://localhost:5100", DevMode: true,
+		APIURL: "http://localhost:5100", InternalCertificates: true,
 		DBName: "megapolos", DBUser: "megapolos",
 		AddSelfNode: true, NodeRootPassword: "megapolos",
 	}
@@ -348,7 +348,7 @@ func TestCursorMarkerNavigation(t *testing.T) {
 }
 
 func TestWrapCommand(t *testing.T) {
-	cmd := "megapolos-installer --standalone --dev-mode --base-domain=testing.local --host-ip=1.2.3.4 --node-root-password=*** --wipe --reset-db"
+	cmd := "megapolos-installer --standalone --internal-certificates --base-domain=testing.local --host-ip=1.2.3.4 --node-root-password=*** --wipe --reset-db"
 	got := wrapCommand(cmd, 40)
 	for _, line := range strings.Split(got, "\n") {
 		if len([]rune(line)) > 40 {

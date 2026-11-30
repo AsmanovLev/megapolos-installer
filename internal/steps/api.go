@@ -96,8 +96,8 @@ func apiQueryWait(c *Ctx, w io.Writer, token, query string, variables map[string
 }
 
 // baseDomainStep: базовый домен инстансов (<instance>-<role>.<baseDomain>).
-// В devMode сертификаты под него подписывает Megapolos Root CA (self-signed);
-// в prod — certbot/Let's Encrypt (нужен публичный домен + DNS на ноду).
+// Издатель сертификата определяется isPublic домена и явным
+// useInternalCertificates: публичные — Let's Encrypt, приватные/offline — CA.
 func baseDomainStep() Step {
 	return StepFunc{
 		N: "base-domain", D: []string{"token"},
@@ -125,13 +125,16 @@ func baseDomainStep() Step {
 				map[string]any{"values": map[string]any{
 					"name":         c.O.BaseDomain,
 					"isBaseDomain": true,
+					"scope":        "global",
+					"kind":         "root",
+					"isPublic":     true,
 				}})
 			if err != nil {
 				return fmt.Errorf("createDomain: %w", err)
 			}
 			fmt.Fprintf(w, "базовый домен %s добавлен: %s\n", c.O.BaseDomain, data)
 			fmt.Fprintf(w, "DNS: настрой wildcard *.%s → IP этой машины (или /etc/hosts).\n", c.O.BaseDomain)
-			fmt.Fprintf(w, "devMode: сертификаты подпишет Megapolos Root CA — скачай CA из GUI и добавь в доверенные.\n")
+			fmt.Fprintf(w, "Сертификаты: внутренние (Megapolos CA) при useInternalCertificates, иначе Let's Encrypt; CA можно скачать из GUI.\n")
 			return nil
 		},
 	}

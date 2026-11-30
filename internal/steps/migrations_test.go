@@ -49,11 +49,16 @@ func TestMigrationsSentinels(t *testing.T) {
 	// Миграции, которым не нужен Sentinel: написаны идемпотентно.
 	allowNoSentinel := map[string]bool{
 		"034-dedupe-internal-network-connection.sql": true, // DELETE + CREATE UNIQUE INDEX IF NOT EXISTS
+		"040-backfill-domain-parent_id.sql":          true, // UPDATE только parent_id IS NULL
+		"041-add-container-port.sql":                 true, // CREATE TABLE IF NOT EXISTS + backfill
+		"043-backfill-zones.sql":                     true, // INSERT/UPDATE ... WHERE NOT EXISTS/NULL
 	}
 	// Миграции данных (INSERT/UPDATE), которым не нужен Expect*: результат —
 	// строки, а не объект схемы; проверяется сентинелом.
 	allowNoExpect := map[string]bool{
-		"028-add-preset-tech-stacks.sql": true, // INSERT ... WHERE NOT EXISTS
+		"028-add-preset-tech-stacks.sql":    true, // INSERT ... WHERE NOT EXISTS
+		"040-backfill-domain-parent_id.sql": true, // UPDATE только parent_id IS NULL
+		"043-backfill-zones.sql":            true, // INSERT/UPDATE ... WHERE NOT EXISTS/NULL
 	}
 	for _, m := range migrations {
 		if m.Sentinel == "" && !allowNoSentinel[m.Name] {

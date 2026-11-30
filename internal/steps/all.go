@@ -944,9 +944,9 @@ func coreConfigStep(coreDir string) Step {
 		},
 		RunF: func(c *Ctx, w io.Writer) error {
 			return writeFile(c, w, filepath.Join(coreDir, "config", "config.json"),
-				RenderCoreConfig(c.O.Secret, c.O.DBUser, c.O.DBPass, c.O.DBName, c.O.Debug, c.O.DevMode,
+				RenderCoreConfig(c.O.Secret, c.O.DBUser, c.O.DBPass, c.O.DBName, c.O.Debug, c.O.InternalCertificates,
 					c.O.NetworkMode, c.O.NetworkPool, c.O.NodeSubnetPrefix,
-					c.O.CatalogURL, c.O.CatalogServiceKey),
+					c.O.CatalogURL, c.O.CatalogServiceKey, c.O.RegistryPassword),
 				0o600, c.O.SvcUser+":"+c.O.SvcUser)
 		},
 	}
@@ -1148,7 +1148,7 @@ func systemdStep(coreDir, guiDir string, gui bool) Step {
 var tokenRe = regexp.MustCompile(`token: '(eyJ[A-Za-z0-9_.\-]+)`)
 
 // guiTLSStep: HTTPS для GUI. Сертификат подписан Megapolos Root CA (тот же CA,
-// что платформа выдаёт на инстансы в devMode) — импортировал CA в браузер,
+// что платформа выдаёт на инстансы) — импортировал CA в браузер,
 // доверяешь и GUI, и приложениям. :80 остаётся открытым.
 func guiTLSStep(coreDir, guiDir string) Step {
 	const crtPath, keyPath = "/etc/megapolos/gui.crt", "/etc/megapolos/gui.key"
