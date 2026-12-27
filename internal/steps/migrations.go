@@ -249,6 +249,87 @@ func psqlTrue(c *Ctx, sql string) bool {
 	return err == nil && strings.TrimSpace(s) != ""
 }
 
+// dbObjectsNeedOwnershipFix — в public есть таблицы/последовательности/представления,
+// принадлежащие не роли ядра (обычно postgres: дамп и миграции выполняются от него).
+// Без передачи владения ядро получает «нет доступа к таблице …» (42501).
+func dbObjectsNeedOwnershipFix(c *Ctx) (bool, error) {
+	s, err := psqlQ(c, fmt.Sprintf(
+		"SELECT 1 FROM pg_class c "+
+			"JOIN pg_namespace n ON n.oid=c.relnamespace "+
+			"JOIN pg_roles r ON r.oid=c.relowner "+
+			"WHERE n.nspname='public' AND r.rolname <> %s "+
+			"AND c.relkind IN ('r','p','v','m','S','f') LIMIT 1",
+		shellQuoteLiteral(c.O.DBUser)))
+	if err != nil {
+		return false, err
+	}
+	return strings.TrimSpace(s) != "", nil
+}
+
+// ensureDbObjectOwnership — передаёт владение объектами public роли ядра.
+// REASSIGN OWNED BY postgres недоступен: он падает на системном расширении
+// plpgsql, поэтому меняем владельца только пользовательских объектов public.
+func ensureDbObjectOwnership(c *Ctx, w io.Writer) error {
+	need, err := dbObjectsNeedOwnershipFix(c)
+	if err != nil {
+		return fmt.Errorf("проверка владельцев объектов БД: %w", err)
+	}
+	if !need {
+		return nil
+	}
+	fmt.Fprintf(w, "объекты БД в public принадлежат не роли %s — передаю владение роли\n", c.O.DBUser)
+	sql := fmt.Sprintf(`DO $do$
+DECLARE
+  r record;
+  target text := %s;
+BEGIN
+  FOR r IN SELECT c.relname FROM pg_class c
+           JOIN pg_namespace n ON n.oid=c.relnamespace
+           JOIN pg_roles ro ON ro.oid=c.relowner
+           WHERE n.nspname='public' AND ro.rolname <> target AND c.relkind IN ('r','p')
+  LOOP
+    EXECUTE format('ALTER TABLE public.%%I OWNER TO %%I', r.relname, target);
+  END LOOP;
+  FOR r IN SELECT c.relname FROM pg_class c
+           JOIN pg_namespace n ON n.oid=c.relnamespace
+           JOIN pg_roles ro ON ro.oid=c.relowner
+           WHERE n.nspname='public' AND ro.rolname <> target AND c.relkind='v'
+  LOOP
+    EXECUTE format('ALTER VIEW public.%%I OWNER TO %%I', r.relname, target);
+  END LOOP;
+  FOR r IN SELECT c.relname FROM pg_class c
+           JOIN pg_namespace n ON n.oid=c.relnamespace
+           JOIN pg_roles ro ON ro.oid=c.relowner
+           WHERE n.nspname='public' AND ro.rolname <> target AND c.relkind='m'
+  LOOP
+    EXECUTE format('ALTER MATERIALIZED VIEW public.%%I OWNER TO %%I', r.relname, target);
+  END LOOP;
+  FOR r IN SELECT c.relname FROM pg_class c
+           JOIN pg_namespace n ON n.oid=c.relnamespace
+           JOIN pg_roles ro ON ro.oid=c.relowner
+           WHERE n.nspname='public' AND ro.rolname <> target AND c.relkind='S'
+  LOOP
+    EXECUTE format('ALTER SEQUENCE public.%%I OWNER TO %%I', r.relname, target);
+  END LOOP;
+  FOR r IN SELECT p.proname, pg_get_function_identity_arguments(p.oid) AS args FROM pg_proc p
+           JOIN pg_namespace n ON n.oid=p.pronamespace
+           JOIN pg_roles ro ON ro.oid=p.proowner
+           WHERE n.nspname='public' AND ro.rolname <> target AND p.prokind='f'
+  LOOP
+    EXECUTE format('ALTER FUNCTION public.%%I(%%s) OWNER TO %%I', r.proname, r.args, target);
+  END LOOP;
+  EXECUTE format('ALTER SCHEMA public OWNER TO %%I', target);
+  EXECUTE format('GRANT ALL ON SCHEMA public TO %%I', target);
+END
+$do$;`, shellQuoteLiteral(c.O.DBUser))
+	if err := sh(c, w, fmt.Sprintf(
+		"sudo -u postgres psql -v ON_ERROR_STOP=1 -q -d %s -c %s",
+		c.O.DBName, shellQuote(sql))); err != nil {
+		return fmt.Errorf("передача владения объектами БД роли %s: %w", c.O.DBUser, err)
+	}
+	return nil
+}
+
 // shellQuote — безопасное экранирование для одинарных кавычек bash.
 func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"

@@ -152,9 +152,12 @@ func ensureBaseDomain(c *Ctx, w io.Writer) (string, error) {
 // waitNodeRunning — ждём lifeStatus 'running': стадии (init/prepare/registry)
 // запускают ansible в фоне и сразу возвращаются. Как install.ts: сначала пауза,
 // чтобы не поймать прошлый 'running', затем polling до ~7.5 мин.
-func waitNodeRunning(c *Ctx, w io.Writer, nodeID, label string) error {
+func waitNodeRunning(c *Ctx, w io.Writer, nodeID, label string, done func() bool) error {
 	// ждём старта ansible (нода уходит в updating); иначе поймаем прошлый 'running'
-	// и ложно решим, что стадия прошла (так маскировался сбой коллекций на jammy)
+	// и ложно решим, что стадия прошла (так маскировался сбой коллекций на jammy).
+	// Некоторые стадии (install-registry -> SystemAppService.syncRegistry)
+	// выполняются синхронно и не переводят ноду в updating — для них достаточно
+	// появившегося артефакта стадии.
 	seenUpdating := false
 	for i := 0; i < 20; i++ {
 		data, err := apiQuery(c, c.O.Token, "query($id: String!) { getNode(id: $id) { lifeStatus } }",
@@ -162,6 +165,10 @@ func waitNodeRunning(c *Ctx, w io.Writer, nodeID, label string) error {
 		if err == nil && strings.Contains(string(data), `"updating"`) {
 			seenUpdating = true
 			break
+		}
+		if done != nil && done() {
+			fmt.Fprintf(w, "%s: стадия завершилась синхронно (артефакт на месте)\n", label)
+			return nil
 		}
 		time.Sleep(1500 * time.Millisecond)
 	}
@@ -621,14 +628,14 @@ func nodeChain(c *Ctx, w io.Writer, nodeID string) error {
 		artifactOK := stage.HasArtifact(c)
 		// --retry-stage: явный запрос повторить стадию — не пропускаем даже
 		// при готовом артефакте/маркере.
-		if c.O.RetryStage == "" && artifactOK && (markerExists || c.O.Resume) {
-			fmt.Fprintf(w, "%s: артефакт на месте — пропускаю%s\n",
-				stage.Label, func() string {
-					if markerExists {
-						return " (по маркеру)"
-					}
-					return " (--resume)"
-				}())
+		if c.O.RetryStage == "" && artifactOK {
+			reason := " (по артефакту)"
+			if markerExists {
+				reason = " (по маркеру)"
+			} else if c.O.Resume {
+				reason = " (--resume)"
+			}
+			fmt.Fprintf(w, "%s: артефакт на месте — пропускаю%s\n", stage.Label, reason)
 			writeStageMarker(c, stage.Key)
 			continue
 		}
@@ -637,11 +644,13 @@ func nodeChain(c *Ctx, w io.Writer, nodeID string) error {
 			_ = os.Remove(stageMarkerPath(stage.Key))
 		}
 		fmt.Fprintf(w, "%s...\n", stage.Label)
+		hadArtifact := stage.HasArtifact(c)
 		if _, err := gql(c, w, fmt.Sprintf("mutation($id: String!) { %s(id: $id) }", stage.Mutation),
 			map[string]any{"id": nodeID}); err != nil {
 			return fmt.Errorf("%s: %w\nПодсказка: %s", stage.Label, err, stage.OnFailureHint)
 		}
-		if err := waitNodeRunning(c, w, nodeID, stage.Label); err != nil {
+		done := func() bool { return !hadArtifact && stage.HasArtifact(c) }
+		if err := waitNodeRunning(c, w, nodeID, stage.Label, done); err != nil {
 			return err
 		}
 		// post-check: артефакт должен появиться (ansible смог перезаписать)
@@ -780,10 +789,10 @@ func deployGUIApp(c *Ctx, w io.Writer, nodeID string) error {
 	if err := json.Unmarshal(apps, &appList); err != nil {
 		return err
 	}
+	appID := ""
 	for _, a := range appList.GetAllApp {
 		if a.Name == appName {
-			fmt.Fprintln(w, "приложение megapolos-gui уже есть — финальный updateNode выполнит bootstrap")
-			return nil
+			appID = a.ID
 		}
 	}
 
@@ -825,124 +834,218 @@ func deployGUIApp(c *Ctx, w io.Writer, nodeID string) error {
 		repoID = created.CreateRepository.ID
 	}
 
-	if _, err := gql(c, w, "mutation($input: AppInput!) { installApp(input: $input) }",
-		map[string]any{"input": map[string]any{
-			"name": appName, "description": appName,
-			"infrastructureType": "Application",
-		}}); err != nil {
-		return fmt.Errorf("installApp(gui): %w", err)
-	}
-	apps2, err := gql(c, w, "{ getAllApp { id name } }", nil)
-	if err != nil {
-		return err
-	}
-	appList.GetAllApp = nil
-	if err := json.Unmarshal(apps2, &appList); err != nil {
-		return err
-	}
-	appID := ""
-	for _, a := range appList.GetAllApp {
-		if a.Name == appName {
-			appID = a.ID
-		}
-	}
 	if appID == "" {
-		return fmt.Errorf("приложение %s не найдено после installApp", appName)
+		if _, err := gql(c, w, "mutation($input: AppInput!) { installApp(input: $input) }",
+			map[string]any{"input": map[string]any{
+				"name": appName, "description": appName,
+				"infrastructureType": "Application",
+			}}); err != nil {
+			return fmt.Errorf("installApp(gui): %w", err)
+		}
+		apps2, err := gql(c, w, "{ getAllApp { id name } }", nil)
+		if err != nil {
+			return err
+		}
+		appList.GetAllApp = nil
+		if err := json.Unmarshal(apps2, &appList); err != nil {
+			return err
+		}
+		for _, a := range appList.GetAllApp {
+			if a.Name == appName {
+				appID = a.ID
+			}
+		}
+		if appID == "" {
+			return fmt.Errorf("приложение %s не найдено после installApp", appName)
+		}
+		fmt.Fprintln(w, "приложение megapolos-gui создано")
+	} else {
+		fmt.Fprintln(w, "приложение megapolos-gui уже есть — проверяю образ/версию/инстанс")
 	}
 
-	// image
-	res, err := gql(c, w, "mutation($values: ImageInput!) { createImage(values: $values) { id } }",
-		map[string]any{"values": map[string]any{
-			"app": appID, "name": appName, "image": appName,
-			"innerPort": 80, "buildNumber": 1, "repository": repoID, "branch": c.O.GUIRef,
-		}})
+	// image: get-or-create + сборка только если ещё не Built
+	imageID := ""
+	imageStatus := ""
+	imgListData, err := gql(c, w, "{ getAllImage { id name status app { id } } }", nil)
 	if err != nil {
-		return fmt.Errorf("createImage: %w", err)
-	}
-	var img struct {
-		CreateImage struct {
-			ID string `json:"id"`
-		} `json:"createImage"`
-	}
-	if err := json.Unmarshal(res, &img); err != nil {
 		return err
 	}
-	imageID := img.CreateImage.ID
-
-	fmt.Fprintln(w, "сборка образа GUI (docker build + push в registry)…")
-	if _, err := gql(c, w, "mutation($imageId: String!) { buildImage(imageId: $imageId) }",
-		map[string]any{"imageId": imageID}); err != nil {
-		return fmt.Errorf("buildImage: %w", err)
+	var imgList struct {
+		GetAllImage []struct {
+			ID, Name, Status string
+			App              struct {
+				ID string `json:"id"`
+			} `json:"app"`
+		} `json:"getAllImage"`
 	}
-	lastStatus := ""
-	for i := 0; i < 360; i++ { // до 30 минут: на слабых машинах npm-сборка идёт долго
-		data, err := apiQuery(c, c.O.Token, "query($id: String!) { getImage(id: $id) { status } }",
-			map[string]any{"id": imageID})
-		if err == nil {
-			var st struct {
-				GetImage struct {
-					Status string `json:"status"`
-				} `json:"getImage"`
+	if err := json.Unmarshal(imgListData, &imgList); err != nil {
+		return err
+	}
+	for _, im := range imgList.GetAllImage {
+		if im.Name == appName && im.App.ID == appID {
+			imageID = im.ID
+			imageStatus = im.Status
+		}
+	}
+	if imageID == "" {
+		res, err := gql(c, w, "mutation($values: ImageInput!) { createImage(values: $values) { id } }",
+			map[string]any{"values": map[string]any{
+				"app": appID, "name": appName, "image": appName,
+				"innerPort": 80, "buildNumber": 1, "repository": repoID, "branch": c.O.GUIRef,
+			}})
+		if err != nil {
+			return fmt.Errorf("createImage: %w", err)
+		}
+		var img struct {
+			CreateImage struct {
+				ID string `json:"id"`
+			} `json:"createImage"`
+		}
+		if err := json.Unmarshal(res, &img); err != nil {
+			return err
+		}
+		imageID = img.CreateImage.ID
+	} else if imageStatus == "Built" {
+		fmt.Fprintf(w, "образ GUI уже собран (image=%s)\n", imageID)
+	}
+
+	if imageStatus != "Built" {
+		fmt.Fprintln(w, "сборка образа GUI (docker build + push в registry)…")
+		if _, err := gql(c, w, "mutation($imageId: String!) { buildImage(imageId: $imageId) }",
+			map[string]any{"imageId": imageID}); err != nil {
+			return fmt.Errorf("buildImage: %w", err)
+		}
+		lastStatus := ""
+		built := false
+		for i := 0; i < 360; i++ { // до 30 минут: на слабых машинах npm-сборка идёт долго
+			data, err := apiQuery(c, c.O.Token, "query($id: String!) { getImage(id: $id) { status } }",
+				map[string]any{"id": imageID})
+			if err == nil {
+				var st struct {
+					GetImage struct {
+						Status string `json:"status"`
+					} `json:"getImage"`
+				}
+				if json.Unmarshal(data, &st) == nil {
+					s := st.GetImage.Status
+					if s != lastStatus {
+						lastStatus = s
+						fmt.Fprintf(w, "  статус сборки: %s\n", s)
+					}
+					if s == "Built" {
+						built = true
+						break
+					}
+					if s == "Error" {
+						return fmt.Errorf("сборка образа GUI завершилась ошибкой (status=Error); логи: journalctl -u megapolos-core")
+					}
+				}
 			}
-			if json.Unmarshal(data, &st) == nil {
-				s := st.GetImage.Status
-				if s != lastStatus {
-					lastStatus = s
-					fmt.Fprintf(w, "  статус сборки: %s\n", s)
-				}
-				if s == "Built" {
-					goto built
-				}
-				if s == "Error" {
-					return fmt.Errorf("сборка образа GUI завершилась ошибкой (status=Error); логи: journalctl -u megapolos-core")
+			time.Sleep(5 * time.Second)
+		}
+		if !built {
+			return fmt.Errorf("образ GUI не собрался за 30 минут (последний статус: %s)", lastStatus)
+		}
+	}
+
+	// configuration + app version: get-or-create
+	verData, err := gql(c, w, "{ getAllAppVersion { id version buildNumber app { id } configuration { id } } }", nil)
+	if err != nil {
+		return err
+	}
+	var verList struct {
+		GetAllAppVersion []struct {
+			ID, Version   string
+			BuildNumber   int
+			App           struct{ ID string `json:"id"` } `json:"app"`
+			Configuration *struct {
+				ID string `json:"id"`
+			} `json:"configuration"`
+		} `json:"getAllAppVersion"`
+	}
+	if err := json.Unmarshal(verData, &verList); err != nil {
+		return err
+	}
+	verID, confID := "", ""
+	for _, v := range verList.GetAllAppVersion {
+		if v.App.ID == appID && v.BuildNumber == 1 {
+			verID = v.ID
+			if v.Configuration != nil {
+				confID = v.Configuration.ID
+			}
+			break
+		}
+	}
+	if verID == "" {
+		// rootDomain: ядро (without_docker_swarm) требует его в createConfiguration,
+		// а базовый домен создаётся отдельным шагом base-domain позже bootstrap —
+		// поэтому здесь гарантируем его get-or-create.
+		rootDomainID, err := ensureBaseDomain(c, w)
+		if err != nil {
+			return err
+		}
+		if confID == "" {
+			confListData, err := gql(c, w, "{ getAllConfiguration { id name app { id } } }", nil)
+			if err != nil {
+				return err
+			}
+			var confList struct {
+				GetAllConfiguration []struct {
+					ID, Name string
+					App      struct{ ID string `json:"id"` } `json:"app"`
+				} `json:"getAllConfiguration"`
+			}
+			if err := json.Unmarshal(confListData, &confList); err != nil {
+				return err
+			}
+			for _, cf := range confList.GetAllConfiguration {
+				if cf.App.ID == appID && cf.Name == "default" {
+					confID = cf.ID
+					break
 				}
 			}
 		}
-		time.Sleep(5 * time.Second)
-	}
-	return fmt.Errorf("образ GUI не собрался за 30 минут (последний статус: %s)", lastStatus)
-built:
+		if confID == "" {
+			confData := map[string]any{"name": "default", "services": []any{}}
+			if rootDomainID != "" {
+				confData["rootDomain"] = rootDomainID
+			}
+			conf, err := gql(c, w, "mutation($appId: String!, $configurationData: ConfigurationDataInput!) { createConfiguration(appId: $appId, configurationData: $configurationData) { id } }",
+				map[string]any{"appId": appID, "configurationData": confData})
+			if err != nil {
+				return fmt.Errorf("createConfiguration: %w", err)
+			}
+			var confParsed struct {
+				CreateConfiguration struct {
+					ID string `json:"id"`
+				} `json:"createConfiguration"`
+			}
+			if err := json.Unmarshal(conf, &confParsed); err != nil {
+				return err
+			}
+			confID = confParsed.CreateConfiguration.ID
+		}
 
-	// rootDomain: ядро (without_docker_swarm) требует его в createConfiguration,
-	// а базовый домен создаётся отдельным шагом base-domain позже bootstrap —
-	// поэтому здесь гарантируем его get-or-create.
-	rootDomainID, err := ensureBaseDomain(c, w)
-	if err != nil {
-		return err
-	}
-	confData := map[string]any{"name": "default", "services": []any{}}
-	if rootDomainID != "" {
-		confData["rootDomain"] = rootDomainID
-	}
-	conf, err := gql(c, w, "mutation($appId: String!, $configurationData: ConfigurationDataInput!) { createConfiguration(appId: $appId, configurationData: $configurationData) { id } }",
-		map[string]any{"appId": appID, "configurationData": confData})
-	if err != nil {
-		return fmt.Errorf("createConfiguration: %w", err)
-	}
-	var confParsed struct {
-		CreateConfiguration struct {
-			ID string `json:"id"`
-		} `json:"createConfiguration"`
-	}
-	if err := json.Unmarshal(conf, &confParsed); err != nil {
-		return err
-	}
-
-	ver, err := gql(c, w, "mutation($d: AppVersionInput!, $images: [AppVersionImageInput!]!) { createAppVersion(appVersionData: $d, images: $images) { id } }",
-		map[string]any{
-			"d":      map[string]any{"app": appID, "configuration": confParsed.CreateConfiguration.ID, "buildNumber": 1, "version": "1.0.0"},
-			"images": []any{map[string]any{"imageId": imageID}},
-		})
-	if err != nil {
-		return fmt.Errorf("createAppVersion: %w", err)
-	}
-	var verParsed struct {
-		CreateAppVersion struct {
-			ID string `json:"id"`
-		} `json:"createAppVersion"`
-	}
-	if err := json.Unmarshal(ver, &verParsed); err != nil {
-		return err
+		ver, err := gql(c, w, "mutation($d: AppVersionInput!, $images: [AppVersionImageInput!]!) { createAppVersion(appVersionData: $d, images: $images) { id } }",
+			map[string]any{
+				"d":      map[string]any{"app": appID, "configuration": confID, "buildNumber": 1, "version": "1.0.0"},
+				"images": []any{map[string]any{"imageId": imageID}},
+			})
+		if err != nil {
+			return fmt.Errorf("createAppVersion: %w", err)
+		}
+		var verParsed struct {
+			CreateAppVersion struct {
+				ID string `json:"id"`
+			} `json:"createAppVersion"`
+		}
+		if err := json.Unmarshal(ver, &verParsed); err != nil {
+			return err
+		}
+		verID = verParsed.CreateAppVersion.ID
+		fmt.Fprintf(w, "версия GUI создана (id=%s)\n", verID)
+	} else {
+		fmt.Fprintf(w, "версия GUI уже есть (id=%s, configuration=%s)\n", verID, confID)
 	}
 
 	// API URL и домен GUI — из ClusterSettings (единый источник после
@@ -966,30 +1069,56 @@ built:
 	if strings.TrimSpace(c.O.APIURL) == "" {
 		c.O.APIURL = apiURL
 	}
-	port := map[string]any{
-		"role": "default", "innerPort": 80,
-		"domain": map[string]any{
-			"domainData": map[string]any{"name": guiDomain},
-		},
+
+	// instance: get-or-create
+	instData, err := gql(c, w, "{ getAllAppInstance { id name app { id } } }", nil)
+	if err != nil {
+		return err
 	}
-	container := map[string]any{
-		"name": appName, "role": "app", "node": nodeID, "image": imageID,
-		"ports": []any{port}, "volumes": []any{}, "dbs": []any{},
-		"envs": []any{map[string]any{"name": "MEGAPOLOS_SERVER", "value": apiURL}},
+	var instList struct {
+		GetAllAppInstance []struct {
+			ID, Name string
+			App      struct{ ID string `json:"id"` } `json:"app"`
+		} `json:"getAllAppInstance"`
 	}
-	// createConfiguratedInstance и updateNode — «тяжёлые»: внутри updateNode
-	// ядро синхронно гоняет ansible (deploy_native + reconcile СУБД). Это
-	// минуты работы, поэтому вызываем apiQueryLong (60 мин, без ретраев),
-	// а не короткий apiQuery с повтором (иначе накладываются ansible-прогоны
-	// и установка падает с "context deadline exceeded").
-	if _, err := apiQueryLong(c, c.O.Token, "mutation($d: InstanceDataInput!, $v: ID!) { createConfiguratedInstance(instanceData: $d, appVersionId: $v) { id } }",
-		map[string]any{
-			"d": map[string]any{"name": appName, "containers": []any{container}},
-			"v": verParsed.CreateAppVersion.ID,
-		}); err != nil {
-		return fmt.Errorf("createConfiguratedInstance: %w", err)
+	if err := json.Unmarshal(instData, &instList); err != nil {
+		return err
 	}
-	fmt.Fprintf(w, "приложение megapolos-gui подготовлено на https://%s (API %s); контейнер задеплоит финальный updateNode\n", guiDomain, apiURL)
+	instanceExists := false
+	for _, in := range instList.GetAllAppInstance {
+		if in.Name == appName && in.App.ID == appID {
+			instanceExists = true
+			break
+		}
+	}
+	if !instanceExists {
+		port := map[string]any{
+			"role": "default", "innerPort": 80,
+			"domain": map[string]any{
+				"domainData": map[string]any{"name": guiDomain},
+			},
+		}
+		container := map[string]any{
+			"name": appName, "role": "app", "node": nodeID, "image": imageID,
+			"ports": []any{port}, "volumes": []any{}, "dbs": []any{},
+			"envs": []any{map[string]any{"name": "MEGAPOLOS_SERVER", "value": apiURL}},
+		}
+		// createConfiguratedInstance и updateNode — «тяжёлые»: внутри updateNode
+		// ядро синхронно гоняет ansible (deploy_native + reconcile СУБД). Это
+		// минуты работы, поэтому вызываем apiQueryLong (60 мин, без ретраев),
+		// а не короткий apiQuery с повтором (иначе накладываются ansible-прогоны
+		// и установка падает с "context deadline exceeded").
+		if _, err := apiQueryLong(c, c.O.Token, "mutation($d: InstanceDataInput!, $v: ID!) { createConfiguratedInstance(instanceData: $d, appVersionId: $v) { id } }",
+			map[string]any{
+				"d": map[string]any{"name": appName, "containers": []any{container}},
+				"v": verID,
+			}); err != nil {
+			return fmt.Errorf("createConfiguratedInstance: %w", err)
+		}
+		fmt.Fprintf(w, "приложение megapolos-gui подготовлено на https://%s (API %s); контейнер задеплоит финальный updateNode\n", guiDomain, apiURL)
+	} else {
+		fmt.Fprintf(w, "инстанс %s уже есть; контейнер обновит финальный updateNode\n", appName)
+	}
 	return nil
 }
 

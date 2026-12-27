@@ -921,6 +921,9 @@ func dbMigrateStep(coreDir string) StepFunc {
 			if pending := pendingMigrations(c); len(pending) > 0 {
 				return false, "неприменённых миграций: " + strings.Join(pending, ", ")
 			}
+			if need, err := dbObjectsNeedOwnershipFix(c); err == nil && need {
+				return false, fmt.Sprintf("объекты БД в public принадлежат не роли %s — передаю владельцу", c.O.DBUser)
+			}
 			return true, "схема актуальна"
 		},
 		RunF: func(c *Ctx, w io.Writer) error {
@@ -949,6 +952,9 @@ func dbMigrateStep(coreDir string) StepFunc {
 			// Инкрементальные миграции install/0NN-*.sql по реестру.
 			if err := applyPendingMigrations(c, w, coreDir); err != nil {
 				return fmt.Errorf("миграции схемы: %w", err)
+			}
+			if err := ensureDbObjectOwnership(c, w); err != nil {
+				return err
 			}
 			return assertSchemaSentinels(c)
 		},
