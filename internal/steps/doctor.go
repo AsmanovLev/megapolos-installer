@@ -96,8 +96,13 @@ func newDoctorCtx() *Ctx {
 	}
 	if b, err := os.ReadFile("/var/lib/megapolos/installer.cfg"); err == nil {
 		var cfg struct {
-			DBName     string
-			InstallDir string
+			DBName                string
+			InstallDir            string
+			NetworkLocalCidr      string
+			NetworkLocalInterface string
+			ManageLocalNetwork    bool
+			NetworkPool           string
+			NetworkReserved       []string
 		}
 		if json.Unmarshal(b, &cfg) == nil {
 			if cfg.DBName != "" {
@@ -105,6 +110,18 @@ func newDoctorCtx() *Ctx {
 			}
 			if cfg.InstallDir != "" {
 				installDir = cfg.InstallDir
+			}
+			return &Ctx{
+				Context: context.Background(),
+				Ex:      sys.Real{},
+				O: &Opts{
+					DBName: dbName, InstallDir: installDir,
+					NetworkLocalCidr:      cfg.NetworkLocalCidr,
+					NetworkLocalInterface: cfg.NetworkLocalInterface,
+					ManageLocalNetwork:    cfg.ManageLocalNetwork,
+					NetworkPool:           cfg.NetworkPool,
+					NetworkReserved:       cfg.NetworkReserved,
+				},
 			}
 		}
 	}
@@ -226,7 +243,8 @@ func Doctor(w io.Writer) (DoctorReport, int) {
 	fmt.Fprintln(w, "[7] Системные приложения, домены, БД и сеть")
 	sysProblems := doctorSystemState(c, w)
 	dbProblems := doctorDBState(c, w)
-	report.SystemProblems = sysProblems + dbProblems
+	netProblems := doctorLocalNetworkState(c, w)
+	report.SystemProblems = sysProblems + dbProblems + netProblems
 	fmt.Fprintf(w, "  проблем в секции: %d\n", report.SystemProblems)
 	fmt.Fprintln(w)
 

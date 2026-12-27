@@ -99,18 +99,21 @@ type Opts struct {
 	NetworkMode string
 	// NetworkPool/nodeSubnetPrefix — F1: пул подсетей нод кластера и префикс
 	// подсети на ноду. При native+непустом пуле записываются в config.json ядра.
-	NetworkPool      string
-	NodeSubnetPrefix int
-	NetworkReserved  []string
-	VPNPool          string
-	VPNSubnetPrefix  int
-	VPNUseVti        bool
-	LeaveSwarm       bool
-	LeEmail          string
-	LeStaging        bool
-	AcmeWebroot      string
-	CADir            string
-	NodeMetrics      NodeMetricsConfig
+	NetworkPool           string
+	NodeSubnetPrefix      int
+	NetworkReserved       []string
+	NetworkLocalInterface string
+	NetworkLocalCidr      string
+	ManageLocalNetwork    bool
+	VPNPool               string
+	VPNSubnetPrefix       int
+	VPNUseVti             bool
+	LeaveSwarm            bool
+	LeEmail               string
+	LeStaging             bool
+	AcmeWebroot           string
+	CADir                 string
+	NodeMetrics           NodeMetricsConfig
 	// NodeName/NodeDomain — имя ноды (по умолчанию из hostname) и её домен.
 	NodeName   string
 	NodeDomain string
@@ -213,6 +216,15 @@ func (o *Opts) ReproductionCommand() string {
 	}
 	if o.NetworkReserved != nil {
 		add("network-reserved-subnets", strings.Join(o.NetworkReserved, ","))
+	}
+	if o.NetworkLocalCidr != "" {
+		add("network-local-cidr", o.NetworkLocalCidr)
+	}
+	if o.NetworkLocalInterface != "" && o.NetworkLocalInterface != "auto" {
+		add("network-local-interface", o.NetworkLocalInterface)
+	}
+	if o.NetworkLocalCidr != "" && !o.ManageLocalNetwork {
+		args = append(args, "--manage-local-network=false")
 	}
 	if o.VPNPool != "" {
 		add("vpn-pool", o.VPNPool)

@@ -316,6 +316,16 @@ func Run(o *steps.Opts, jobs int) (runErr error) {
 		}
 	})
 	form.AddFormItem(newMarkerField("network-pool (пул подсетей нод, F1)", o.NetworkPool, 0, false, func(s string) { o.NetworkPool = strings.TrimSpace(s) }))
+	form.AddFormItem(newMarkerField("Локальный IP/CIDR ноды (маска = /24)", o.NetworkLocalCidr, 0, false, func(s string) { o.NetworkLocalCidr = strings.TrimSpace(s) }))
+	if o.NetworkLocalInterface == "" {
+		o.NetworkLocalInterface = "auto"
+	}
+	form.AddFormItem(newMarkerField("Интерфейс локальной сети (auto)", o.NetworkLocalInterface, 0, false, func(s string) { o.NetworkLocalInterface = strings.TrimSpace(s) }))
+	localManageDefault := o.ManageLocalNetwork
+	if o.NetworkLocalCidr == "" {
+		localManageDefault = true
+	}
+	form.AddCheckbox("Управлять локальной сетью (netplan)", localManageDefault, func(b bool) { o.ManageLocalNetwork = b })
 	if o.NodeMetrics.IntervalMs == 0 {
 		o.NodeMetrics = steps.NodeMetricsConfig{Enabled: true, IntervalMs: 60000, BatchSize: 5}
 	}
@@ -359,6 +369,19 @@ func Run(o *steps.Opts, jobs int) (runErr error) {
 			if hn, err := os.Hostname(); err == nil && strings.TrimSpace(hn) != "" {
 				o.NodeName = strings.ToLower(strings.TrimSpace(hn))
 			}
+		}
+		if o.NetworkLocalCidr != "" {
+			cidr, ip, err := steps.NormalizeLocalCidr(o.NetworkLocalCidr)
+			if err != nil {
+				runErr = err
+				app.Stop()
+				return
+			}
+			o.NetworkLocalCidr = cidr
+			o.LANIP = ip
+		}
+		if o.NetworkLocalInterface == "" {
+			o.NetworkLocalInterface = "auto"
 		}
 		if o.CoreRef == "" || o.GUIRef == "" {
 			runErr = fmt.Errorf("core/gui ref не могут быть пустыми")

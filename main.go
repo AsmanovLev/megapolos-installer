@@ -181,45 +181,48 @@ func saveInstallerCfg(opts *steps.Opts) {
 		return
 	}
 	cfg := struct {
-		Source               string
-		CoreRef              string
-		GUIRef               string
-		APIURL               string
-		CatalogURL           string
-		CatalogServiceKey    string
-		GUI                  bool
-		GUIApp               bool
-		GUIDomain            string
-		GUITLS               bool
-		Standalone           bool
-		NetworkMode          string
-		NetworkPool          string
-		NodeSubnetPrefix     int
-		NetworkReserved      []string
-		VPNPool              string
-		VPNSubnetPrefix      int
-		VPNUseVti            bool
-		LeaveSwarm           bool
-		LeEmail              string
-		LeStaging            bool
-		AcmeWebroot          string
-		CADir                string
-		NodeMetrics          bool
-		NodeMetricsInterval  int
-		NodeMetricsBatch     int
-		NodeName             string
-		NodeDomain           string
-		SchemaUpdate         bool
-		BaseDomain           string
-		RepoPackages         bool
-		ForceCompat          bool
-		InternalCertificates bool
-		DBName               string
-		DBUser               string
-		InstallDir           string
-		NodeRootPass         string
-		Swap                 string
-		HostIP               string
+		Source                string
+		CoreRef               string
+		GUIRef                string
+		APIURL                string
+		CatalogURL            string
+		CatalogServiceKey     string
+		GUI                   bool
+		GUIApp                bool
+		GUIDomain             string
+		GUITLS                bool
+		Standalone            bool
+		NetworkMode           string
+		NetworkPool           string
+		NodeSubnetPrefix      int
+		NetworkReserved       []string
+		NetworkLocalInterface string
+		NetworkLocalCidr      string
+		ManageLocalNetwork    bool
+		VPNPool               string
+		VPNSubnetPrefix       int
+		VPNUseVti             bool
+		LeaveSwarm            bool
+		LeEmail               string
+		LeStaging             bool
+		AcmeWebroot           string
+		CADir                 string
+		NodeMetrics           bool
+		NodeMetricsInterval   int
+		NodeMetricsBatch      int
+		NodeName              string
+		NodeDomain            string
+		SchemaUpdate          bool
+		BaseDomain            string
+		RepoPackages          bool
+		ForceCompat           bool
+		InternalCertificates  bool
+		DBName                string
+		DBUser                string
+		InstallDir            string
+		NodeRootPass          string
+		Swap                  string
+		HostIP                string
 		// Секреты: нужны, чтобы восстановиться после потери config.json
 		// (например удалили /opt/megapolos) при живой БД — иначе новый
 		// пароль роли ≠ пароль в БД → 28P01.
@@ -233,9 +236,12 @@ func saveInstallerCfg(opts *steps.Opts) {
 		GUIDomain: opts.GUIDomain, GUITLS: opts.GUITLS,
 		Standalone:  opts.Standalone,
 		NetworkMode: opts.NetworkMode, NetworkPool: opts.NetworkPool,
-		NodeSubnetPrefix: opts.NodeSubnetPrefix,
-		NetworkReserved:  opts.NetworkReserved,
-		VPNPool:          opts.VPNPool, VPNSubnetPrefix: opts.VPNSubnetPrefix,
+		NodeSubnetPrefix:      opts.NodeSubnetPrefix,
+		NetworkReserved:       opts.NetworkReserved,
+		NetworkLocalInterface: opts.NetworkLocalInterface,
+		NetworkLocalCidr:      opts.NetworkLocalCidr,
+		ManageLocalNetwork:    opts.ManageLocalNetwork,
+		VPNPool:               opts.VPNPool, VPNSubnetPrefix: opts.VPNSubnetPrefix,
 		VPNUseVti: opts.VPNUseVti, LeaveSwarm: opts.LeaveSwarm,
 		LeEmail: opts.LeEmail, LeStaging: opts.LeStaging,
 		AcmeWebroot: opts.AcmeWebroot, CADir: opts.CADir,
@@ -309,24 +315,27 @@ func loadInstallerCfg(explicit map[string]bool) map[string]string {
 		"DBName": "db-name", "DBUser": "db-user", "InstallDir": "dir",
 		"NodeRootPass": "node-root-password", "Swap": "swap", "HostIP": "host-ip",
 		"NetworkMode": "network-mode", "NetworkPool": "network-pool",
-		"NodeSubnetPrefix":    "node-subnet-prefix",
-		"NetworkReserved":     "network-reserved-subnets",
-		"VPNPool":             "vpn-pool",
-		"VPNSubnetPrefix":     "vpn-subnet-prefix",
-		"VPNUseVti":           "vpn-use-vti",
-		"LeaveSwarm":          "leave-swarm",
-		"LeEmail":             "le-email",
-		"LeStaging":           "le-staging",
-		"AcmeWebroot":         "acme-webroot",
-		"CADir":               "ca-dir",
-		"NodeMetrics":         "node-metrics",
-		"NodeMetricsInterval": "node-metrics-interval",
-		"NodeMetricsBatch":    "node-metrics-batch",
-		"NodeName":            "node-name",
-		"NodeDomain":          "node-domain",
-		"SchemaUpdate":        "schema-update",
-		"CatalogURL":          "catalog-url",
-		"CatalogServiceKey":   "catalog-service-key",
+		"NodeSubnetPrefix":      "node-subnet-prefix",
+		"NetworkReserved":       "network-reserved-subnets",
+		"NetworkLocalInterface": "network-local-interface",
+		"NetworkLocalCidr":      "network-local-cidr",
+		"ManageLocalNetwork":    "manage-local-network",
+		"VPNPool":               "vpn-pool",
+		"VPNSubnetPrefix":       "vpn-subnet-prefix",
+		"VPNUseVti":             "vpn-use-vti",
+		"LeaveSwarm":            "leave-swarm",
+		"LeEmail":               "le-email",
+		"LeStaging":             "le-staging",
+		"AcmeWebroot":           "acme-webroot",
+		"CADir":                 "ca-dir",
+		"NodeMetrics":           "node-metrics",
+		"NodeMetricsInterval":   "node-metrics-interval",
+		"NodeMetricsBatch":      "node-metrics-batch",
+		"NodeName":              "node-name",
+		"NodeDomain":            "node-domain",
+		"SchemaUpdate":          "schema-update",
+		"CatalogURL":            "catalog-url",
+		"CatalogServiceKey":     "catalog-service-key",
 	}
 	out := make(map[string]string)
 	for jsonKey, v := range cfg {
@@ -569,6 +578,9 @@ func main() {
 		nodeName     = flag.String("node-name", envOr("MEGAPOLOS_NODE_NAME", ""), "имя core-ноды (пусто = из hostname)")
 		nodeDomain   = flag.String("node-domain", envOr("MEGAPOLOS_NODE_DOMAIN", ""), "домен core-ноды под base-domain (пусто = <node>.<base>)")
 		netReserved  = flag.String("network-reserved-subnets", envOr("MEGAPOLOS_NETWORK_RESERVED_SUBNETS", "172.17.0.0/16"), "зарезервированные подсети через запятую (не выдаются нодам)")
+		localCidr    = flag.String("network-local-cidr", envOr("MEGAPOLOS_NETWORK_LOCAL_CIDR", ""), "локальный IP/CIDR ноды для сети между нодами (без маски = /24)")
+		localIface   = flag.String("network-local-interface", envOr("MEGAPOLOS_NETWORK_LOCAL_INTERFACE", "auto"), "интерфейс локальной сети (auto = определить автоматически)")
+		manageLocal  = flag.Bool("manage-local-network", envBool("MEGAPOLOS_MANAGE_LOCAL_NETWORK", false), "управлять локальной сетью ноды через netplan (по умолчанию true при заданном network-local-cidr)")
 		vpnPool      = flag.String("vpn-pool", envOr("MEGAPOLOS_VPN_POOL", ""), "пул VPN-адресов нод (напр. 10.10.0.0/16; пусто = не использовать)")
 		vpnPrefix    = flag.Int("vpn-subnet-prefix", envInt("MEGAPOLOS_VPN_SUBNET_PREFIX", 32), "префикс VPN-адреса на ноду")
 		vpnUseVti    = flag.Bool("vpn-use-vti", envBool("MEGAPOLOS_VPN_USE_VTI", false), "поднимать VTI/if_id туннель для маршрутизации за NAT")
@@ -606,6 +618,7 @@ func main() {
 	// дефолт и установщик создаст «левый» домен рядом с существующим.
 	explicit := map[string]bool{}
 	flag.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
+	manageLocalFromCfg := false
 	if cfg := loadInstallerCfg(explicit); cfg != nil {
 		applyCfgToFlag("source", cfg["source"], func(v string) { *source = v })
 		applyCfgToFlag("core-ref", cfg["core-ref"], func(v string) { *coreRef = v })
@@ -627,6 +640,12 @@ func main() {
 			}
 		})
 		applyCfgToFlag("network-reserved-subnets", cfg["network-reserved-subnets"], func(v string) { *netReserved = v })
+		applyCfgToFlag("network-local-cidr", cfg["network-local-cidr"], func(v string) { *localCidr = v })
+		applyCfgToFlag("network-local-interface", cfg["network-local-interface"], func(v string) { *localIface = v })
+		if v, ok := cfg["manage-local-network"]; ok {
+			*manageLocal = v != "false"
+			manageLocalFromCfg = true
+		}
 		applyCfgToFlag("vpn-pool", cfg["vpn-pool"], func(v string) { *vpnPool = v })
 		applyCfgToFlag("vpn-subnet-prefix", cfg["vpn-subnet-prefix"], func(v string) {
 			if n, err := strconv.Atoi(v); err == nil {
@@ -805,7 +824,8 @@ func main() {
 			*guiOn, *guiApp, *guiTLS, *standalone, *wipe, *resetDB, *repoPackages, *forceCompat,
 			*internalCerts, *debug, *yes, *noTUI, *nodeName, *nodeDomain, *netReserved,
 			*vpnPool, strconv.Itoa(*vpnPrefix), *vpnUseVti, *leaveSwarm, *leEmail, *leStaging,
-			*acmeWebroot, *caDir, *nodeMetrics, strconv.Itoa(*nmInterval), strconv.Itoa(*nmBatch), *schemaUpdate))
+			*acmeWebroot, *caDir, *nodeMetrics, strconv.Itoa(*nmInterval), strconv.Itoa(*nmBatch), *schemaUpdate,
+			*localCidr, *localIface, *manageLocal))
 		return
 	}
 	if *doctor {
@@ -960,6 +980,25 @@ func main() {
 	if nodeNameVal == "" {
 		nodeNameVal = sanitizeHostname(hostname)
 	}
+	networkLocalCidrVal := strings.TrimSpace(*localCidr)
+	networkLocalIfaceVal := strings.TrimSpace(*localIface)
+	if networkLocalIfaceVal == "" {
+		networkLocalIfaceVal = "auto"
+	}
+	manageLocalVal := *manageLocal
+	if !explicit["manage-local-network"] && !manageLocalFromCfg &&
+		os.Getenv("MEGAPOLOS_MANAGE_LOCAL_NETWORK") == "" {
+		manageLocalVal = networkLocalCidrVal != ""
+	}
+	if networkLocalCidrVal != "" {
+		cidr, localIP, err := steps.NormalizeLocalCidr(networkLocalCidrVal)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "FAIL:", err)
+			os.Exit(1)
+		}
+		networkLocalCidrVal = cidr
+		lanIP = localIP // локальный адрес ноды используется как localAddress/dbms.host
+	}
 	var reservedList []string
 	for _, part := range strings.Split(*netReserved, ",") {
 		if s := strings.TrimSpace(part); s != "" {
@@ -971,65 +1010,68 @@ func main() {
 	}
 
 	opts := &steps.Opts{
-		GitBase:              gitBase,
-		Source:               *source,
-		CoreRef:              *coreRef,
-		GUIRef:               *guiRef,
-		APIURL:               apiURLVal,
-		CatalogURL:           strings.TrimSpace(*catalogURL),
-		CatalogServiceKey:    strings.TrimSpace(*catalogKey),
-		InternalCertificates: *internalCerts,
-		Debug:                *debug,
-		DBName:               *dbName,
-		DBUser:               *dbUser,
-		DBPass:               dbPass,
-		Secret:               secret,
-		RegistryPassword:     registryPass,
-		InstallDir:           *dir,
-		BundleDir:            bundleDir,
-		AptProxy:             aptProxy,
-		NpmRegistry:          npmRegistry,
-		NodeRootPassword:     *nodePass,
-		BaseDomain:           *baseDomain,
-		ZoneLocalNetwork:     *zoneLocal,
-		ZoneGlobalNetwork:    *zoneGlobal,
-		ZoneVpn:              *zoneVpn,
-		GUI:                  *guiOn || *guiApp,
-		GUIApp:               *guiApp,
-		GUIDomain:            guiDomainVal,
-		GUITLS:               *guiTLS,
-		Standalone:           *standalone,
-		Wipe:                 *wipe,
-		ResetDB:              *resetDB,
-		RepoPackages:         *repoPackages,
-		ForceCompat:          *forceCompat,
-		LANIP:                lanIP,
-		Swap:                 *swapMode,
-		SvcUser:              "megapolos",
-		HostIP:               hostIPVal,
-		NetworkMode:          *networkMode,
-		NetworkPool:          *networkPool,
-		NodeSubnetPrefix:     *subnetPrefix,
-		NetworkReserved:      reservedList,
-		VPNPool:              strings.TrimSpace(*vpnPool),
-		VPNSubnetPrefix:      *vpnPrefix,
-		VPNUseVti:            *vpnUseVti,
-		LeaveSwarm:           *leaveSwarm,
-		LeEmail:              strings.TrimSpace(*leEmail),
-		LeStaging:            *leStaging,
-		AcmeWebroot:          strings.TrimSpace(*acmeWebroot),
-		CADir:                strings.TrimSpace(*caDir),
-		NodeMetrics:          steps.NodeMetricsConfig{Enabled: *nodeMetrics, IntervalMs: *nmInterval, BatchSize: *nmBatch},
-		NodeName:             nodeNameVal,
-		NodeDomain:           strings.ToLower(strings.TrimSpace(*nodeDomain)),
-		SchemaUpdate:         *schemaUpdate,
-		SrcKind:              src.Kind,
-		SrcHuman:             src.Human,
-		Hostname:             hostname,
-		NodeMajor:            18,
-		PgMajor:              16,
-		Resume:               *resume,
-		RetryStage:           *retryStage,
+		GitBase:               gitBase,
+		Source:                *source,
+		CoreRef:               *coreRef,
+		GUIRef:                *guiRef,
+		APIURL:                apiURLVal,
+		CatalogURL:            strings.TrimSpace(*catalogURL),
+		CatalogServiceKey:     strings.TrimSpace(*catalogKey),
+		InternalCertificates:  *internalCerts,
+		Debug:                 *debug,
+		DBName:                *dbName,
+		DBUser:                *dbUser,
+		DBPass:                dbPass,
+		Secret:                secret,
+		RegistryPassword:      registryPass,
+		InstallDir:            *dir,
+		BundleDir:             bundleDir,
+		AptProxy:              aptProxy,
+		NpmRegistry:           npmRegistry,
+		NodeRootPassword:      *nodePass,
+		BaseDomain:            *baseDomain,
+		ZoneLocalNetwork:      *zoneLocal,
+		ZoneGlobalNetwork:     *zoneGlobal,
+		ZoneVpn:               *zoneVpn,
+		GUI:                   *guiOn || *guiApp,
+		GUIApp:                *guiApp,
+		GUIDomain:             guiDomainVal,
+		GUITLS:                *guiTLS,
+		Standalone:            *standalone,
+		Wipe:                  *wipe,
+		ResetDB:               *resetDB,
+		RepoPackages:          *repoPackages,
+		ForceCompat:           *forceCompat,
+		LANIP:                 lanIP,
+		Swap:                  *swapMode,
+		SvcUser:               "megapolos",
+		HostIP:                hostIPVal,
+		NetworkMode:           *networkMode,
+		NetworkPool:           *networkPool,
+		NodeSubnetPrefix:      *subnetPrefix,
+		NetworkReserved:       reservedList,
+		NetworkLocalInterface: networkLocalIfaceVal,
+		NetworkLocalCidr:      networkLocalCidrVal,
+		ManageLocalNetwork:    manageLocalVal,
+		VPNPool:               strings.TrimSpace(*vpnPool),
+		VPNSubnetPrefix:       *vpnPrefix,
+		VPNUseVti:             *vpnUseVti,
+		LeaveSwarm:            *leaveSwarm,
+		LeEmail:               strings.TrimSpace(*leEmail),
+		LeStaging:             *leStaging,
+		AcmeWebroot:           strings.TrimSpace(*acmeWebroot),
+		CADir:                 strings.TrimSpace(*caDir),
+		NodeMetrics:           steps.NodeMetricsConfig{Enabled: *nodeMetrics, IntervalMs: *nmInterval, BatchSize: *nmBatch},
+		NodeName:              nodeNameVal,
+		NodeDomain:            strings.ToLower(strings.TrimSpace(*nodeDomain)),
+		SchemaUpdate:          *schemaUpdate,
+		SrcKind:               src.Kind,
+		SrcHuman:              src.Human,
+		Hostname:              hostname,
+		NodeMajor:             18,
+		PgMajor:               16,
+		Resume:                *resume,
+		RetryStage:            *retryStage,
 	}
 	// hostfwd-порты имеют смысл только в user-net (в bridge VM доступна по LAN-IP)
 	if vmEnv["NET"] != "bridge" {
@@ -1161,7 +1203,7 @@ func main() {
 	fmt.Println("  Логи:   journalctl -u megapolos-core -f")
 }
 
-func buildCommandLine(coreRef, guiRef, source, sourceCustom, apiURL, catalogURL, catalogKey, guiDomain, dbName, dbUser, dir, bundle, selfNode, nodePass, baseDomain, swapMode, hostIP, networkMode, networkPool, subnetPrefix string, guiOn, guiApp, guiTLS, standalone, wipe, resetDB, repoPackages, forceCompat, internalCerts, debug, yes, noTUI bool, nodeName, nodeDomain, netReserved, vpnPool, vpnPrefix string, vpnUseVti, leaveSwarm bool, leEmail string, leStaging bool, acmeWebroot, caDir string, nodeMetrics bool, nmInterval, nmBatch string, schemaUpdate bool) string {
+func buildCommandLine(coreRef, guiRef, source, sourceCustom, apiURL, catalogURL, catalogKey, guiDomain, dbName, dbUser, dir, bundle, selfNode, nodePass, baseDomain, swapMode, hostIP, networkMode, networkPool, subnetPrefix string, guiOn, guiApp, guiTLS, standalone, wipe, resetDB, repoPackages, forceCompat, internalCerts, debug, yes, noTUI bool, nodeName, nodeDomain, netReserved, vpnPool, vpnPrefix string, vpnUseVti, leaveSwarm bool, leEmail string, leStaging bool, acmeWebroot, caDir string, nodeMetrics bool, nmInterval, nmBatch string, schemaUpdate bool, localCidr, localIface string, manageLocal bool) string {
 	var args []string
 	add := func(name, val string) {
 		if val == "" || val == "false" {
@@ -1256,6 +1298,15 @@ func buildCommandLine(coreRef, guiRef, source, sourceCustom, apiURL, catalogURL,
 	}
 	if netReserved != "" && netReserved != "172.17.0.0/16" {
 		add("network-reserved-subnets", netReserved)
+	}
+	if localCidr != "" {
+		add("network-local-cidr", localCidr)
+	}
+	if localIface != "" && localIface != "auto" {
+		add("network-local-interface", localIface)
+	}
+	if localCidr != "" && !manageLocal {
+		args = append(args, "--manage-local-network=false")
 	}
 	if vpnPool != "" {
 		add("vpn-pool", vpnPool)

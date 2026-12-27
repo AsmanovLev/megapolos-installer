@@ -330,6 +330,13 @@ func ensureNode(c *Ctx, w io.Writer, zoneID string) (string, error) {
 		if !found.IsCore {
 			values["isCore"] = true
 		}
+		if c.O.NetworkLocalCidr != "" {
+			if strings.TrimSpace(c.O.NetworkLocalInterface) != "" && c.O.NetworkLocalInterface != "auto" {
+				values["networkLocalInterface"] = c.O.NetworkLocalInterface
+			}
+			values["networkLocalCidr"] = c.O.NetworkLocalCidr
+			values["manageLocalNetwork"] = c.O.ManageLocalNetwork
+		}
 		if len(values) > 0 {
 			_, err := gql(c, w, "mutation($id: String!, $values: NodeUpdateInput!) { editNode(id: $id, values: $values) }",
 				map[string]any{"id": found.ID, "values": values})
@@ -347,6 +354,13 @@ func ensureNode(c *Ctx, w io.Writer, zoneID string) (string, error) {
 	}
 	if zoneID != "" {
 		values["zone"] = zoneID
+	}
+	if c.O.NetworkLocalCidr != "" {
+		if strings.TrimSpace(c.O.NetworkLocalInterface) != "" && c.O.NetworkLocalInterface != "auto" {
+			values["networkLocalInterface"] = c.O.NetworkLocalInterface
+		}
+		values["networkLocalCidr"] = c.O.NetworkLocalCidr
+		values["manageLocalNetwork"] = c.O.ManageLocalNetwork
 	}
 	res, err := gql(c, w, "mutation($values: NodeInput!) { createNode(values: $values) { id } }",
 		map[string]any{"values": values})
@@ -1158,7 +1172,7 @@ func bootstrapStep() Step {
 		// ВАЖНО: без зависимости от "swarm" — в native-режиме шаг swarmStep не
 		// добавляется в DAG, и ссылка на него оставила бы bootstrap без готовых
 		// зависимостей (зависание runner'а).
-		D: []string{"token", "core:compat", "ansible", "docker-images"},
+		D: []string{"token", "core:compat", "ansible", "docker-images", "network:local"},
 		DetectF: func(c *Ctx) (bool, string) {
 			// --retry-stage: форсируем запуск даже при готовом маркере,
 			// иначе запрошенная стадия никогда не перезапустится.

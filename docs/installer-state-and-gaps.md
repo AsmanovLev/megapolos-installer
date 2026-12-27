@@ -881,3 +881,172 @@ Bash-скрипт из `old_fixes` — установщик внешних за�
 - Добавлена проверка совместимости core по GraphQL (`core:compat`); `--doctor`
   проверяет systemApps/webServers, метки, `dbms.host`, `pg_hba`, домены,
   overlay, образы и версии утилит. README и TUI обновлены.
+
+---
+
+## 8. Автонастройка локальной сети нод (реализовано)
+
+> Реализовано в установщике (`network:local`, netplan) и в ядре
+> (`Node.networkLocalInterface/networkLocalCidr/manageLocalNetwork`,
+> `ansible/network_local.yml`, миграция `049`).
+
+### 8.1. Назначение
+
+Речь о сети между нодами кластера (например, приватный интерфейс `ens6`
+`10.1.116.0/24` с адресами `10.1.116.130` и `10.1.116.129`), а не о
+публичной сети (`ens3`) и не о контейнерной сети/overlay ядра.
+
+Нужно, чтобы при установке было достаточно знать локальный IP (и при
+необходимости интерфейс/префикс), а установщик и/или ядро сами создавали
+netplan-конфиг и использовали этот адрес как `node.localAddress`.
+
+### 8.2. Поля ноды и флаги установщика
+
+Поля Node/GraphQL (добавить миграцией, например `049-node-local-network.sql`):
+
+- `networkLocalInterface` — имя интерфейса (например `ens6`); пусто = auto;
+- `networkLocalCidr` — CIDR локального адреса (например `10.1.116.130/24`);
+- `manageLocalNetwork` — явный флаг «разрешить Megapolos управлять локальной
+  сетью на ноде», по умолчанию `false`; для self-ноды установщик ставит `true`,
+  если задан локальный адрес.
+
+Поля входят в `NodeInput`/`NodeUpdateInput` и отображаются в GUI. Для первой
+(core) ноды установщик передаёт их при `createNode`/`editNode`.
+
+Флаги/параметры установщика (и env `MEGAPOLOS_*`, поля TUI, `installer.cfg`):
+
+- `--network-local-cidr=<ip[/prefix]>` — локальный адрес ноды; если маска не
+  указана, **по умолчанию предполагается `/24`** (`10.1.116.130` →
+  `10.1.116.130/24`);
+- `--network-local-interface=<iface|auto>` — интерфейс; по умолчанию `auto`;
+- `--manage-local-network=true|false` — управлять ли netplan-файлом; по
+  умолчанию `true`, если задан `--network-local-cidr`, иначе `false`.
+
+В `Opts` установщика:
+
+- `NetworkLocalCidr` (нормализованный CIDR);
+- `NetworkLocalInterface` (выбранный/заданный интерфейс);
+- `ManageLocalNetwork`;
+- `LocalAddress` = IP-часть CIDR (используется как `node.localAddress`,
+  `dbms.host`, для `pg_hba`, ingress, doctor).
+
+### 8.3. Выбор интерфейса и префикса
+
+Если `manageLocalNetwork` включён и задан `networkLocalCidr`:
+
+1. Если `networkLocalInterface` указан явно — проверить, что интерфейс
+   существует и является физическим ethernet.
+2. Иначе проверить `ip -o -4 addr show`: если этот IP уже настроен на каком-то
+   интерфейсе — использовать его и ничего не менять.
+3. Иначе исключить:
+   - интерфейс default-маршрута;
+   - `lo`, `docker*`, `br-*`, `veth*`, `vxlan*`, `tun*`, `wg*`;
+   - интерфейсы с другим глобальным IPv4.
+4. Если остался ровно один кандидат — выбрать его.
+5. Если кандидатов 0 или больше одного — остановиться с понятной ошибкой и
+   попросить явно указать `networkLocalInterface` / `--network-local-interface`.
+
+Префикс:
+
+- из `--network-local-cidr`, если он указан (`/24`);
+- иначе `/24` по умолчанию с предупреждением в лог;
+- при наличии IP нескольких нод можно вычислить общий префикс, но `/24` остаётся
+  дефолтом.
+
+Проверки:
+
+- IPv4, не loopback/multicast;
+- CIDR не пересекается с `networkPool`, `networkReservedSubnets` и Docker-
+  подсетями;
+- адрес не занят другим интерфейсом.
+
+### 8.4. Работа установщика
+
+Новый шаг DAG `network:local` (до `bootstrap`, после базовых пакетов):
+
+1. Если `ManageLocalNetwork == false` или `NetworkLocalCidr == ""` — шаг
+   пропускается (поведение как раньше).
+2. Если IP уже настроен на выбранном интерфейсе:
+   - если существующий `/etc/netplan/60-megapolos-lan.yaml` наш (с маркером) —
+     обновить при необходимости;
+   - если файл ручной/чужой — не перезаписывать, продолжить с предупреждением.
+3. Если IP не настроен:
+   - если `/etc/netplan/60-megapolos-lan.yaml` существует без маркера
+     `# Managed by Megapolos` — не трогать и завершить шаг ошибкой;
+   - сделать backup существующего файла;
+   - записать `/etc/netplan/60-megapolos-lan.yaml` (0600, root):
+
+     ```yaml
+     # Managed by Megapolos installer
+     network:
+       version: 2
+       ethernets:
+         ens6:
+           addresses:
+             - 10.1.116.130/24
+           optional: true
+     ```
+
+   - выполнить `netplan generate`, затем `netplan apply`;
+   - проверить, что `ip -4 addr show dev <iface>` содержит нужный CIDR;
+   - при ошибке восстановить backup.
+4. Публичный интерфейс, default-маршрут, DNS и `50-cloud-init.yaml` не
+   изменяются; gateway для локальной сети не задаётся.
+
+`--wipe`:
+
+- удалять `/etc/netplan/60-megapolos-lan.yaml` только если в файле есть маркер
+  `# Managed by Megapolos installer` (или `# Managed by Megapolos` от ядра);
+- ручной файл без маркера не удалять;
+- после удаления выполнить `netplan generate`/`netplan apply`, только если файл
+  был наш.
+
+`--doctor`:
+
+- проверять наличие IP/CIDR на интерфейсе и совпадение с `node.localAddress`;
+- проверять маркер netplan-файла и предупреждать, если файл ручной;
+- проверять отсутствие конфликтов с `networkPool`/Docker-сетями.
+
+### 8.5. Работа ядра Megapolos
+
+Для первой (core) ноды сеть настраивает установщик; ядро только использует
+`node.localAddress`/новые поля в существующих playbook’ах (`init.yml`,
+`core.yml`, `deploy_native.yml`, reconcile СУБД, сертификаты, firewall/overlay).
+
+Для нод, добавляемых через GUI/API:
+
+1. Пользователь задаёт в форме ноды:
+   - `localAddress` (IP без маски или CIDR);
+   - `networkLocalInterface` (пусто = auto);
+   - `networkLocalCidr` (если пусто — из `localAddress` с маской `/24`);
+   - `manageLocalNetwork = true` (явное согласие на управление сетью).
+2. В `initNode`/`updateNode` перед основными playbook’ами запускается
+   `ansible/network_local.yml` (условно), только если `manageLocalNetwork`:
+   - определяет интерфейс/IP по тем же правилам, что и установщик;
+   - если IP уже есть — no-op;
+   - если файл с маркером Megapolos — backup + обновление;
+   - если файл ручной без маркера — ошибка без перезаписи;
+   - генерирует тот же netplan-шаблон и применяет его (`netplan generate`,
+     `netplan apply`, проверка IP).
+3. После настройки используются существующие механизмы ядра:
+   - `localAddress` для SSH/Docker API/сертификатов (SAN);
+   - `localAddress` как underlay overlay/VXLAN;
+   - адрес в `network_peers`, firewall/allowlist;
+   - адрес в `pg_hba` на core-ноде;
+   - `dbms.host` = `localAddress` ноды-владельца.
+4. `networkLocalCidr`/`networkLocalInterface`/`manageLocalNetwork` сохраняются
+   в БД и доступны в GraphQL/GUI и `--doctor` ядра.
+5. При изменении полей в GUI и `updateNode` playbook идемпотентно применяет
+   новый CIDR/интерфейс; при выключенном `manageLocalNetwork` ядро сеть не
+   трогает.
+
+### 8.6. Ограничения
+
+- при нескольких свободных ethernet-интерфейсах автоопределение невозможно —
+  требуется явный `networkLocalInterface`;
+- один IP без маски трактуется как `/24` (с явным предупреждением);
+- netplan-конфиг поддерживается для Ubuntu/Debian; на системах без netplan
+  шаг завершается понятной ошибкой;
+- gateway/DNS/публичныйdefault-маршрут не меняются — локальная сеть работает
+  как connected-маршрут;
+- ручные netplan-файлы без маркера Megapolos автоматически не перезаписываются.

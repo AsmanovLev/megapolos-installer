@@ -296,6 +296,17 @@ func All(o *Opts) []Step {
 					fmt.Fprintln(w, "сохраняю /data/registry (для удаления образов используйте --wipe --reset-db)")
 				}
 
+				// 3b. Локальная сеть: удаляем netplan только если он наш.
+				if b, err := os.ReadFile(localNetworkFile); err == nil {
+					if isManagedLocalNetplan(string(b)) {
+						fmt.Fprintf(w, "удаляю %s (Managed by Megapolos)\n", localNetworkFile)
+						shTolerant(c, w, "rm -f "+localNetworkFile)
+						shTolerant(c, w, "netplan generate && netplan apply")
+					} else {
+						fmt.Fprintf(w, "сохраняю %s (ручной файл, не управляется Megapolos)\n", localNetworkFile)
+					}
+				}
+
 				// 4. Удаляем каталог установки
 				if c.O.InstallDir != "" && c.O.InstallDir != "/" {
 					fmt.Fprintf(w, "удаляю %s\n", c.O.InstallDir)
@@ -487,6 +498,7 @@ func All(o *Opts) []Step {
 			},
 		},
 		packagesStep(),
+		networkLocalStep(),
 		ansibleStep(),
 		userStep(),
 		dockerImagesStep(),

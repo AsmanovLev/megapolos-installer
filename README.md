@@ -89,6 +89,17 @@ sudo /mnt/megapolos-bundle/installer --no-tui --yes   # headless
   `leaveSwarm` в `config.json`). Межнодовый overlay/VPN и `br_netfilter`/iptables
   применяет ядро при `updateNode`; установщик настраивает параметры и первую
   (core) ноду.
+- `--network-local-cidr=<ip[/prefix]>` — локальный адрес ноды для сети между
+  нодами (если маска не указана, предполагается `/24`). При заданном адресе
+  установщик создаёт `/etc/netplan/60-megapolos-lan.yaml` с маркером
+  `Managed by Megapolos`, настраивает интерфейс и использует этот адрес как
+  `node.localAddress`/`dbms.host`.
+- `--network-local-interface=<auto|ens6>` — интерфейс локальной сети; `auto`
+  выбирает интерфейс с уже настроенным IP или единственный свободный физический
+  ethernet (кроме default-маршрута).
+- `--manage-local-network=true|false` — управлять ли netplan-файлом; по
+  умолчанию `true`, если задан `--network-local-cidr`. Ручной файл без маркера
+  не перезаписывается и не удаляется при `--wipe`.
 - `--le-email`, `--le-staging`, `--acme-webroot`, `--ca-dir` — ACME/CA ядра.
 - `--node-metrics`, `--node-metrics-interval`, `--node-metrics-batch` — сбор
   метрик нод (`nodeMetrics` в `config.json`).

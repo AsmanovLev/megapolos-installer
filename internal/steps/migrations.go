@@ -204,6 +204,13 @@ var migrations = []migration{
 		Name:     "048-zero-domain-outer-ports.sql",
 		Sentinel: "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM container_port WHERE domain_id IS NOT NULL AND outer_port IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM container WHERE domain_id IS NOT NULL AND outer_port IS NOT NULL)",
 	},
+	{
+		// Локальная сеть ноды: интерфейс, CIDR и разрешение управления netplan.
+		Name:          "049-node-local-network.sql",
+		Sentinel:      colSentinels([]string{"node.network_local_cidr", "node.network_local_interface", "node.manage_local_network"}),
+		ExpectColumn:  "node.network_local_cidr",
+		ExpectColumns: []string{"node.network_local_interface", "node.manage_local_network"},
+	},
 }
 
 // colSentinels — SQL-проверка существования набора колонок table.column.
