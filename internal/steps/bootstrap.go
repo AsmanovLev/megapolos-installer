@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
 	"megapolos/installer/internal/sys"
@@ -26,9 +25,9 @@ import (
 // =============================================================================
 
 // dockerImages — образы, нужные платформе и сборке приложений оффлайн:
-// registry (INSTALL REGISTRY), nginx (контейнер ноды INIT),
-// node:18 + busybox:1.35 (FROM в Dockerfile'ах core/gui).
-var dockerImages = []string{"registry:2", "nginx:latest", "node:18", "busybox:1.35"}
+// registry (системный registry), nginx (контейнер ноды ingress),
+// httpd:2 (htpasswd для registry), node:18 + busybox:1.35 (FROM в Dockerfile'ах).
+var dockerImages = []string{"registry:2", "nginx:latest", "httpd:2", "node:18", "busybox:1.35"}
 
 func imageTarName(image string) string {
 	return strings.NewReplacer(":", "-", "/", "-").Replace(image) + ".tar.gz"
@@ -129,9 +128,9 @@ func ensureBaseDomain(c *Ctx, w io.Writer) (string, error) {
 		map[string]any{"values": map[string]any{
 			"name":         c.O.BaseDomain,
 			"isBaseDomain": true,
-			"scope":        "global",
+			"scope":        domainScopeForBase(c.O.BaseDomain),
 			"kind":         "root",
-			"isPublic":     true,
+			"isPublic":     !isLocalBaseDomain(c.O.BaseDomain),
 		}})
 	if err != nil {
 		return "", fmt.Errorf("createDomain: %w", err)
@@ -235,17 +234,48 @@ func ensureDefaultZone(c *Ctx, w io.Writer) (string, error) {
 	return created.CreateZone.ID, nil
 }
 
-// ensureNode — get-or-create нода 'localhost' (host=localhost: node-nginx
-// ожидает серт <host>.crt, а registry.conf — localhost.crt).
+func sanitizeNodeName(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	var b strings.Builder
+	for _, r := range s {
+		ok := (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-'
+		if ok {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	out := strings.Trim(b.String(), "-.")
+	if out == "" {
+		return "core"
+	}
+	return out
+}
+
+// nodeLocalAddress — LAN-адрес self-ноды (dbms.host и localAddress ноды).
+func nodeLocalAddress(c *Ctx) string {
+	if v := strings.TrimSpace(c.O.LANIP); v != "" {
+		return v
+	}
+	return "localhost"
+}
+
+// ensureNode — get-or-create core-нода с именем из --node-name/hostname
+// (а не жёстко localhost), обновляет localAddress и пароль root.
 func ensureNode(c *Ctx, w io.Writer, zoneID string) (string, error) {
-	data, err := gql(c, w, "{ getAllNode { id name host user isCore zone { id } } }", nil)
+	target := strings.TrimSpace(c.O.NodeName)
+	if target == "" {
+		target = sanitizeNodeName(c.O.Hostname)
+	}
+	data, err := gql(c, w, "{ getAllNode { id name host user isCore localAddress zone { id } } }", nil)
 	if err != nil {
 		return "", err
 	}
 	var parsed struct {
 		GetAllNode []struct {
 			ID, Name, Host, User string
-			IsCore               bool `json:"isCore"`
+			IsCore               bool   `json:"isCore"`
+			LocalAddress         string `json:"localAddress"`
 			Zone                 *struct {
 				ID string `json:"id"`
 			} `json:"zone"`
@@ -254,38 +284,69 @@ func ensureNode(c *Ctx, w io.Writer, zoneID string) (string, error) {
 	if err := json.Unmarshal(data, &parsed); err != nil {
 		return "", err
 	}
-	for _, n := range parsed.GetAllNode {
-		if n.Name == "localhost" {
-			values := map[string]any{
-				"host": "localhost", "user": "root", "password": c.O.NodeRootPassword,
-			}
-			if zoneID != "" && (n.Zone == nil || n.Zone.ID == "") {
-				values["zone"] = zoneID
-			}
-			if !n.IsCore {
-				values["isCore"] = true
-			}
-			if len(values) > 0 {
-				_, err := gql(c, w, "mutation($id: String!, $values: NodeUpdateInput!) { editNode(id: $id, values: $values) }",
-					map[string]any{"id": n.ID, "values": values})
-				if err != nil {
-					return "", fmt.Errorf("editNode: %w", err)
-				}
-				fmt.Fprintln(w, "нода localhost обновлена")
-			}
-			return n.ID, nil
+	var found *struct {
+		ID, Name, Host, User string
+		IsCore               bool   `json:"isCore"`
+		LocalAddress         string `json:"localAddress"`
+		Zone                 *struct {
+			ID string `json:"id"`
+		} `json:"zone"`
+	}
+	for i := range parsed.GetAllNode {
+		if parsed.GetAllNode[i].Name == target {
+			found = &parsed.GetAllNode[i]
+			break
 		}
 	}
+	// Обратная совместимость: существующая core-нода с прежним именем
+	// (например localhost) переименовывается в целевое.
+	if found == nil {
+		for i := range parsed.GetAllNode {
+			if parsed.GetAllNode[i].IsCore {
+				found = &parsed.GetAllNode[i]
+				break
+			}
+		}
+	}
+	localAddr := nodeLocalAddress(c)
+	if found != nil {
+		values := map[string]any{}
+		if found.Name != target {
+			values["name"] = target
+		}
+		if found.Host == "" {
+			values["host"] = "localhost"
+		}
+		if found.User != "root" {
+			values["user"] = "root"
+		}
+		values["password"] = c.O.NodeRootPassword
+		if localAddr != "" && found.LocalAddress != localAddr {
+			values["localAddress"] = localAddr
+		}
+		if zoneID != "" && (found.Zone == nil || found.Zone.ID == "") {
+			values["zone"] = zoneID
+		}
+		if !found.IsCore {
+			values["isCore"] = true
+		}
+		if len(values) > 0 {
+			_, err := gql(c, w, "mutation($id: String!, $values: NodeUpdateInput!) { editNode(id: $id, values: $values) }",
+				map[string]any{"id": found.ID, "values": values})
+			if err != nil {
+				return "", fmt.Errorf("editNode: %w", err)
+			}
+			fmt.Fprintf(w, "нода %s обновлена (localAddress=%s)\n", target, localAddr)
+		}
+		return found.ID, nil
+	}
 	values := map[string]any{
-		"name": "localhost", "host": "localhost", "user": "root",
+		"name": target, "host": "localhost", "user": "root",
 		"password": c.O.NodeRootPassword, "autoCreateInstances": true,
-		"isCore": true,
+		"isCore": true, "localAddress": localAddr,
 	}
 	if zoneID != "" {
 		values["zone"] = zoneID
-	}
-	if ip := c.O.LANIP; ip != "" {
-		values["localAddress"] = ip
 	}
 	res, err := gql(c, w, "mutation($values: NodeInput!) { createNode(values: $values) { id } }",
 		map[string]any{"values": values})
@@ -300,8 +361,80 @@ func ensureNode(c *Ctx, w io.Writer, zoneID string) (string, error) {
 	if err := json.Unmarshal(res, &created); err != nil {
 		return "", err
 	}
-	fmt.Fprintln(w, "нода localhost создана (root@localhost:22)")
+	fmt.Fprintf(w, "нода %s создана (root@localhost:22, localAddress=%s)\n", target, localAddr)
 	return created.CreateNode.ID, nil
+}
+
+func setNodeDomainName(c *Ctx, w io.Writer, nodeID, scope, domain string) error {
+	_, err := gql(c, w, fmt.Sprintf(
+		"mutation($id: String!, $name: String) { setNodeDomain(id: $id, scope: %s, name: $name) { id } }", scope),
+		map[string]any{"id": nodeID, "name": domain})
+	if err != nil {
+		return fmt.Errorf("setNodeDomain(%s): %w", domain, err)
+	}
+	fmt.Fprintf(w, "домен ноды: %s (%s)\n", domain, scope)
+	return nil
+}
+
+// setNodeDomain — назначает домен ноды после ensureClusterDomains.
+func setNodeDomain(c *Ctx, w io.Writer, nodeID string) error {
+	domain := strings.ToLower(strings.TrimSpace(c.O.NodeDomain))
+	if domain == "" {
+		return nil
+	}
+	scope := "global"
+	if isLocalBaseDomain(c.O.BaseDomain) || strings.HasSuffix(domain, ".megapolos.local") {
+		scope = "local"
+	}
+	return setNodeDomainName(c, w, nodeID, scope, domain)
+}
+
+// syncRenamedNodeDomains — если core-нода была переименована (например из
+// старого localhost), а её домены остались localhost.<root>, обновляем их на
+// <node>.<root>, чтобы домены соответствовали имени ноды.
+func syncRenamedNodeDomains(c *Ctx, w io.Writer, nodeID string) error {
+	data, err := gql(c, w, "query($id: String!) { getNode(id: $id) { name localDomain { name } publicDomain { name } } }",
+		map[string]any{"id": nodeID})
+	if err != nil {
+		return nil // best-effort: основную проверку делает doctor
+	}
+	var parsed struct {
+		GetNode struct {
+			Name         string                 `json:"name"`
+			LocalDomain  *struct{ Name string } `json:"localDomain"`
+			PublicDomain *struct{ Name string } `json:"publicDomain"`
+		} `json:"getNode"`
+	}
+	if json.Unmarshal(data, &parsed) != nil {
+		return nil
+	}
+	name := strings.ToLower(strings.TrimSpace(parsed.GetNode.Name))
+	if name == "" || name == "localhost" {
+		return nil
+	}
+	localName := ""
+	if parsed.GetNode.LocalDomain != nil {
+		localName = parsed.GetNode.LocalDomain.Name
+	}
+	if strings.HasPrefix(localName, "localhost.") {
+		target := name + ".megapolos.local"
+		if err := setNodeDomainName(c, w, nodeID, "local", target); err != nil {
+			return err
+		}
+	}
+	if !isLocalBaseDomain(c.O.BaseDomain) && strings.TrimSpace(c.O.BaseDomain) != "" {
+		pubName := ""
+		if parsed.GetNode.PublicDomain != nil {
+			pubName = parsed.GetNode.PublicDomain.Name
+		}
+		if strings.HasPrefix(pubName, "localhost.") {
+			target := name + "." + strings.ToLower(strings.TrimSpace(c.O.BaseDomain))
+			if err := setNodeDomainName(c, w, nodeID, "global", target); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // ensureRegistry — дефолтный docker registry (local/global host, megapolos/megapolos).
@@ -395,6 +528,24 @@ type stageSpec struct {
 	OnFailureHint string
 }
 
+// systemContainerArtifact — контейнер запущен и несёт метки системного
+// приложения Megapolos (megapolos.system=true, system.key, megapolos_id).
+func systemContainerArtifact(c *Ctx, name, key string) bool {
+	if !outOK(c, "docker ps --format '{{.Names}}' | grep -qx "+name) {
+		return false
+	}
+	lbl := func(label string) string {
+		s, err := out(c, fmt.Sprintf("docker inspect -f '{{index .Config.Labels %q}}' %s 2>/dev/null || true", label, name))
+		if err != nil {
+			return ""
+		}
+		return strings.TrimSpace(s)
+	}
+	return lbl("megapolos.system") == "true" &&
+		lbl("megapolos.system.key") == key &&
+		lbl("megapolos_id") != ""
+}
+
 func nodeStages() []stageSpec {
 	return []stageSpec{
 		{
@@ -402,16 +553,17 @@ func nodeStages() []stageSpec {
 			Label:    "INIT (nginx, единый CA)",
 			Mutation: "initNode",
 			HasArtifact: func(c *Ctx) bool {
-				return outOK(c, "docker ps --format '{{.Names}}' | grep -qx nginx")
+				return systemContainerArtifact(c, "nginx", "ingress")
 			},
-			OnFailureHint: "docker exec nginx nginx -t; journalctl -u megapolos-core -n 200 --no-pager",
+			OnFailureHint: "docker exec nginx nginx -t; docker logs --tail 50 nginx; journalctl -u megapolos-core -n 200 --no-pager",
 		},
 		{
 			Key:      stagePrepareForCore,
 			Label:    "PREPARE FOR CORE",
 			Mutation: "prepareNodeForCore",
 			HasArtifact: func(c *Ctx) bool {
-				return sys.FileExists(c, c.Ex, "/data/nginx/conf/core.conf")
+				return sys.FileExists(c, c.Ex, "/data/nginx/conf/core.conf") &&
+					systemContainerArtifact(c, "nginx", "ingress")
 			},
 			OnFailureHint: "docker exec nginx nginx -t; ls -la /data/nginx/conf/",
 		},
@@ -420,9 +572,9 @@ func nodeStages() []stageSpec {
 			Label:    "INSTALL REGISTRY",
 			Mutation: "installRegistryToNode",
 			HasArtifact: func(c *Ctx) bool {
-				return sys.FileExists(c, c.Ex, "/data/registry/docker-compose.yml")
+				return systemContainerArtifact(c, "docker-registry", "registry")
 			},
-			OnFailureHint: "ls -la /data/registry/; docker logs registry 2>&1 | tail -50",
+			OnFailureHint: "docker logs --tail 50 docker-registry; ls -la /data/registry/; journalctl -u megapolos-core -n 200 --no-pager",
 		},
 	}
 }
@@ -490,38 +642,51 @@ func nodeChain(c *Ctx, w io.Writer, nodeID string) error {
 	return nil
 }
 
-// dbmsChain — DBMS из connectionString + системное приложение
-// (infrastructureType DatabaseSystem), как setupDbms в install.ts.
-func dbmsChain(c *Ctx, w io.Writer) error {
-	// существующие DBMS/приложения
-	dbmsData, err := gql(c, w, "{ getDbmss { id name } }", nil)
+// dbmsChain — DBMS из connectionString + приложение DatabaseSystem.
+// host — localAddress ноды (не localhost), чтобы другие ноды могли
+// подключаться к СУБД по LAN.
+func dbmsChain(c *Ctx, w io.Writer, host string) error {
+	if strings.TrimSpace(host) == "" {
+		host = nodeLocalAddress(c)
+	}
+	dbmsData, err := gql(c, w, "{ getDbmss { id name host } }", nil)
 	if err != nil {
 		return err
 	}
 	var dbmsList struct {
 		GetDbmss []struct {
-			Name string `json:"name"`
+			ID, Name, Host string
 		} `json:"getDbmss"`
 	}
 	if err := json.Unmarshal(dbmsData, &dbmsList); err != nil {
 		return err
 	}
 	dbmsName := c.O.DBName // install.ts: имя = БД из connectionString
-	exists := false
-	for _, d := range dbmsList.GetDbmss {
-		if d.Name == dbmsName {
-			exists = true
+	var existing *struct {
+		ID, Name, Host string
+	}
+	for i := range dbmsList.GetDbmss {
+		if dbmsList.GetDbmss[i].Name == dbmsName {
+			existing = &dbmsList.GetDbmss[i]
 		}
 	}
-	if !exists {
+	if existing == nil {
 		if _, err := gql(c, w, "mutation($values: DbmsInput!) { createDbms(values: $values) { id } }",
 			map[string]any{"values": map[string]any{
-				"name": dbmsName, "type": "postgres", "host": "localhost",
+				"name": dbmsName, "type": "postgres", "host": host,
 				"user": c.O.DBUser, "password": c.O.DBPass,
 			}}); err != nil {
 			return fmt.Errorf("createDbms: %w", err)
 		}
-		fmt.Fprintf(w, "DBMS %s создан (postgres@localhost)\n", dbmsName)
+		fmt.Fprintf(w, "DBMS %s создан (postgres@%s)\n", dbmsName, host)
+	} else if existing.Host != host {
+		if _, err := gql(c, w, "mutation($id: String!, $input: DbmsUpdateInput!) { editDbms(id: $id, input: $input) }",
+			map[string]any{"id": existing.ID, "input": map[string]any{"host": host}}); err != nil {
+			return fmt.Errorf("editDbms(host): %w", err)
+		}
+		fmt.Fprintf(w, "DBMS %s: host %q → %q\n", dbmsName, existing.Host, host)
+	} else {
+		fmt.Fprintf(w, "DBMS %s уже существует (host=%s)\n", dbmsName, host)
 	}
 
 	apps, err := gql(c, w, "{ getAllApp { id name } }", nil)
@@ -538,13 +703,13 @@ func dbmsChain(c *Ctx, w io.Writer) error {
 	}
 	for _, a := range appList.GetAllApp {
 		if a.Name == dbmsName {
-			return nil // системное приложение уже есть
+			return nil // приложение DBMS уже есть
 		}
 	}
 	if _, err := gql(c, w, "mutation($input: AppInput!) { installApp(input: $input) }",
 		map[string]any{"input": map[string]any{
 			"name": dbmsName, "description": dbmsName,
-			"infrastructureType": "DatabaseSystem", "system": true,
+			"infrastructureType": "DatabaseSystem",
 		}}); err != nil {
 		return fmt.Errorf("installApp(dbms): %w", err)
 	}
@@ -554,29 +719,36 @@ func dbmsChain(c *Ctx, w io.Writer) error {
 
 // deployGUIApp — GUI как приложение платформы (app-режим):
 // repo → installApp → image → build → configuration → version → instance → swarm update.
-// clusterApiURL — системный API-домен из ClusterSettings (global → local).
-// Пустая строка, если настройки/домены ещё не созданы.
-func clusterApiURL(c *Ctx, w io.Writer) string {
-	data, err := gql(c, w, "{ getClusterSettings { localApiDomain { name } globalApiDomain { name } } }", nil)
+// clusterSystemDomains — системные api/gui домены из ClusterSettings
+// (global → local). Единый источник для GUI-приложения.
+func clusterSystemDomains(c *Ctx, w io.Writer) (apiURL, guiDomain string) {
+	data, err := gql(c, w, "{ getClusterSettings { localApiDomain { name } globalApiDomain { name } localGuiDomain { name } globalGuiDomain { name } } }", nil)
 	if err != nil {
-		return ""
+		return "", ""
 	}
 	var parsed struct {
 		GetClusterSettings *struct {
 			LocalApiDomain  *struct{ Name string } `json:"localApiDomain"`
 			GlobalApiDomain *struct{ Name string } `json:"globalApiDomain"`
+			LocalGuiDomain  *struct{ Name string } `json:"localGuiDomain"`
+			GlobalGuiDomain *struct{ Name string } `json:"globalGuiDomain"`
 		} `json:"getClusterSettings"`
 	}
 	if err := json.Unmarshal(data, &parsed); err != nil || parsed.GetClusterSettings == nil {
-		return ""
+		return "", ""
 	}
-	if parsed.GetClusterSettings.GlobalApiDomain != nil && parsed.GetClusterSettings.GlobalApiDomain.Name != "" {
-		return "https://" + parsed.GetClusterSettings.GlobalApiDomain.Name
+	cs := parsed.GetClusterSettings
+	if cs.GlobalApiDomain != nil && cs.GlobalApiDomain.Name != "" {
+		apiURL = "https://" + cs.GlobalApiDomain.Name
+	} else if cs.LocalApiDomain != nil && cs.LocalApiDomain.Name != "" {
+		apiURL = "https://" + cs.LocalApiDomain.Name
 	}
-	if parsed.GetClusterSettings.LocalApiDomain != nil && parsed.GetClusterSettings.LocalApiDomain.Name != "" {
-		return "https://" + parsed.GetClusterSettings.LocalApiDomain.Name
+	if cs.GlobalGuiDomain != nil && cs.GlobalGuiDomain.Name != "" {
+		guiDomain = cs.GlobalGuiDomain.Name
+	} else if cs.LocalGuiDomain != nil && cs.LocalGuiDomain.Name != "" {
+		guiDomain = cs.LocalGuiDomain.Name
 	}
-	return ""
+	return apiURL, guiDomain
 }
 
 func deployGUIApp(c *Ctx, w io.Writer, nodeID string) error {
@@ -596,10 +768,8 @@ func deployGUIApp(c *Ctx, w io.Writer, nodeID string) error {
 	}
 	for _, a := range appList.GetAllApp {
 		if a.Name == appName {
-			fmt.Fprintln(w, "приложение megapolos-gui уже есть — докатываю swarm")
-			_, err := apiQueryLong(c, c.O.Token, "mutation($id: String!) { updateNode(id: $id, init: false, withRebuild: false, containerIds: []) }",
-				map[string]any{"id": nodeID})
-			return err
+			fmt.Fprintln(w, "приложение megapolos-gui уже есть — финальный updateNode выполнит bootstrap")
+			return nil
 		}
 	}
 
@@ -644,7 +814,7 @@ func deployGUIApp(c *Ctx, w io.Writer, nodeID string) error {
 	if _, err := gql(c, w, "mutation($input: AppInput!) { installApp(input: $input) }",
 		map[string]any{"input": map[string]any{
 			"name": appName, "description": appName,
-			"infrastructureType": "Application", "system": true,
+			"infrastructureType": "Application",
 		}}); err != nil {
 		return fmt.Errorf("installApp(gui): %w", err)
 	}
@@ -761,26 +931,32 @@ built:
 		return err
 	}
 
-	// API для браузера: явно заданный --api-url имеет приоритет. Иначе берём
-	// системный api-домен из ClusterSettings (global → local), который создаёт
-	// ensureClusterDomains; fallback — https://<baseDomain>:5104.
-	apiURL := c.O.APIURL
+	// API URL и домен GUI — из ClusterSettings (единый источник после
+	// ensureClusterDomains); fallback :5104 и outerPort:3000 убраны.
+	clusterAPI, clusterGUI := clusterSystemDomains(c, w)
+	apiURL := strings.TrimSpace(c.O.APIURL)
 	if apiURL == "" {
-		apiURL = clusterApiURL(c, w)
-	}
-	if apiURL == "" && c.O.BaseDomain != "" {
-		apiURL = "https://" + c.O.BaseDomain + ":5104"
+		apiURL = clusterAPI
 	}
 	if apiURL == "" {
-		apiURL = "https://api.megapolos.local"
+		return fmt.Errorf("не найден API-домен в cluster_settings (ensureClusterDomains не выполнен?); задайте --api-url")
+	}
+	guiDomain := strings.TrimSpace(c.O.GUIDomain)
+	if guiDomain == "" {
+		guiDomain = clusterGUI
+	}
+	if guiDomain == "" {
+		return fmt.Errorf("не найден GUI-домен в cluster_settings; задайте --gui-domain")
+	}
+	c.O.GUIDomain = guiDomain
+	if strings.TrimSpace(c.O.APIURL) == "" {
+		c.O.APIURL = apiURL
 	}
 	port := map[string]any{
-		"role": "default", "innerPort": 80, "outerPort": 3000,
-	}
-	if c.O.GUIDomain != "" {
-		port["domain"] = map[string]any{
-			"domainData": map[string]any{"name": c.O.GUIDomain},
-		}
+		"role": "default", "innerPort": 80,
+		"domain": map[string]any{
+			"domainData": map[string]any{"name": guiDomain},
+		},
 	}
 	container := map[string]any{
 		"name": appName, "role": "app", "node": nodeID, "image": imageID,
@@ -799,11 +975,166 @@ built:
 		}); err != nil {
 		return fmt.Errorf("createConfiguratedInstance: %w", err)
 	}
-	if _, err := apiQueryLong(c, c.O.Token, "mutation($id: String!) { updateNode(id: $id, init: false, withRebuild: false, containerIds: []) }",
-		map[string]any{"id": nodeID}); err != nil {
+	fmt.Fprintf(w, "приложение megapolos-gui подготовлено на https://%s (API %s); контейнер задеплоит финальный updateNode\n", guiDomain, apiURL)
+	return nil
+}
+
+// verifySystemApps — проверяет через GraphQL systemApps/webServers и метки
+// контейнеров, что registry/ingress созданы ядром и healthy.
+func verifySystemApps(c *Ctx, w io.Writer, nodeID string) error {
+	query := `{ systemApps { systemUniqueKey health lastError containers { dockerName } }
+		webServers { id name healthStatus lastError node { id name } container { id dockerName } } }`
+	var lastErr string
+	for attempt := 0; attempt < 10; attempt++ {
+		data, err := gql(c, w, query, nil)
+		if err == nil {
+			var parsed struct {
+				SystemApps []struct {
+					SystemUniqueKey string `json:"systemUniqueKey"`
+					Health          string `json:"health"`
+					LastError       string `json:"lastError"`
+					Containers      []struct {
+						DockerName string `json:"dockerName"`
+					} `json:"containers"`
+				} `json:"systemApps"`
+				WebServers []struct {
+					ID           string `json:"id"`
+					Name         string `json:"name"`
+					HealthStatus string `json:"healthStatus"`
+					LastError    string `json:"lastError"`
+					Node         *struct {
+						ID string `json:"id"`
+					} `json:"node"`
+					Container *struct {
+						ID         string `json:"id"`
+						DockerName string `json:"dockerName"`
+					} `json:"container"`
+				} `json:"webServers"`
+			}
+			if uerr := json.Unmarshal(data, &parsed); uerr != nil {
+				return fmt.Errorf("systemApps: разбор ответа: %w", uerr)
+			}
+			byKey := map[string]string{}
+			lastErrByKey := map[string]string{}
+			for _, a := range parsed.SystemApps {
+				byKey[a.SystemUniqueKey] = a.Health
+				lastErrByKey[a.SystemUniqueKey] = a.LastError
+			}
+			var problems []string
+			if byKey["registry"] == "" {
+				problems = append(problems, "systemApp registry отсутствует")
+			} else if byKey["registry"] != "healthy" {
+				problems = append(problems, fmt.Sprintf("registry health=%s %s", byKey["registry"], lastErrByKey["registry"]))
+			}
+			if byKey["ingress"] == "" {
+				problems = append(problems, "systemApp ingress отсутствует")
+			} else if byKey["ingress"] != "healthy" {
+				problems = append(problems, fmt.Sprintf("ingress health=%s %s", byKey["ingress"], lastErrByKey["ingress"]))
+			}
+			wsFound := false
+			for _, ws := range parsed.WebServers {
+				if ws.Node != nil && ws.Node.ID == nodeID {
+					wsFound = true
+					if ws.Container == nil {
+						problems = append(problems, "webServer не связан с container")
+					}
+					if ws.HealthStatus != "" && ws.HealthStatus != "healthy" {
+						problems = append(problems, fmt.Sprintf("webServer health=%s %s", ws.HealthStatus, ws.LastError))
+					}
+				}
+			}
+			if !wsFound {
+				problems = append(problems, "webServer для core-ноды отсутствует (web_server.node_id)")
+			}
+			if !systemContainerArtifact(c, "nginx", "ingress") {
+				problems = append(problems, "контейнер nginx без системных меток megapolos.system.key=ingress/megapolos_id")
+			}
+			if !systemContainerArtifact(c, "docker-registry", "registry") {
+				problems = append(problems, "контейнер docker-registry без системных меток megapolos.system.key=registry/megapolos_id")
+			}
+			if len(problems) == 0 {
+				fmt.Fprintln(w, "системные приложения registry/ingress healthy, метки и связи на месте")
+				return nil
+			}
+			lastErr = strings.Join(problems, "; ")
+		} else {
+			lastErr = err.Error()
+		}
+		select {
+		case <-c.Done():
+			return c.Err()
+		case <-time.After(3 * time.Second):
+		}
+	}
+	return fmt.Errorf("проверка системных приложений не прошла: %s", lastErr)
+}
+
+// verifyRegistryConsistency — docker_registry.container указывает на системный
+// контейнер, а user/password совпадают с config.json ядра.
+func verifyRegistryConsistency(c *Ctx, w io.Writer) error {
+	cfgPath := filepath.Join(c.O.InstallDir, "megapolos-core", "config", "config.json")
+	var cfg struct {
+		RegistryUser     string `json:"registryUser"`
+		RegistryPassword string `json:"registryPassword"`
+	}
+	if b, err := os.ReadFile(cfgPath); err == nil {
+		if json.Unmarshal(b, &cfg) != nil {
+			return fmt.Errorf("config.json не разобран: %s", cfgPath)
+		}
+	}
+	data, err := gql(c, w, "{ getAllDockerRegistry { id name isDefault user password container { id dockerName } } }", nil)
+	if err != nil {
+		return fmt.Errorf("getAllDockerRegistry: %w", err)
+	}
+	var parsed struct {
+		GetAllDockerRegistry []struct {
+			ID        string `json:"id"`
+			Name      string `json:"name"`
+			IsDefault bool   `json:"isDefault"`
+			User      string `json:"user"`
+			Password  string `json:"password"`
+			Container *struct {
+				ID         string `json:"id"`
+				DockerName string `json:"dockerName"`
+			} `json:"container"`
+		} `json:"getAllDockerRegistry"`
+	}
+	if err := json.Unmarshal(data, &parsed); err != nil {
 		return err
 	}
-	fmt.Fprintf(w, "приложение megapolos-gui задеплоено на https://%s (API %s)\n", c.O.GUIDomain, apiURL)
+	var reg *struct {
+		ID        string `json:"id"`
+		Name      string `json:"name"`
+		IsDefault bool   `json:"isDefault"`
+		User      string `json:"user"`
+		Password  string `json:"password"`
+		Container *struct {
+			ID         string `json:"id"`
+			DockerName string `json:"dockerName"`
+		} `json:"container"`
+	}
+	for i := range parsed.GetAllDockerRegistry {
+		if parsed.GetAllDockerRegistry[i].IsDefault {
+			reg = &parsed.GetAllDockerRegistry[i]
+			break
+		}
+	}
+	if reg == nil {
+		return fmt.Errorf("default DockerRegistry не найден")
+	}
+	if reg.Container == nil || reg.Container.ID == "" {
+		return fmt.Errorf("DockerRegistry.container не привязан к системному контейнеру")
+	}
+	if reg.Container.DockerName != "" && reg.Container.DockerName != "docker-registry" {
+		return fmt.Errorf("DockerRegistry.container=%s, ожидался docker-registry", reg.Container.DockerName)
+	}
+	if cfg.RegistryUser != "" && reg.User != cfg.RegistryUser {
+		return fmt.Errorf("DockerRegistry.user=%q ≠ config.json registryUser=%q", reg.User, cfg.RegistryUser)
+	}
+	if cfg.RegistryPassword != "" && reg.Password != cfg.RegistryPassword {
+		return fmt.Errorf("DockerRegistry.password ≠ config.json registryPassword")
+	}
+	fmt.Fprintln(w, "DockerRegistry согласован с config.json и системным контейнером")
 	return nil
 }
 
@@ -827,14 +1158,18 @@ func bootstrapStep() Step {
 		// ВАЖНО: без зависимости от "swarm" — в native-режиме шаг swarmStep не
 		// добавляется в DAG, и ссылка на него оставила бы bootstrap без готовых
 		// зависимостей (зависание runner'а).
-		D: []string{"token", "ansible", "docker-images"},
+		D: []string{"token", "core:compat", "ansible", "docker-images"},
 		DetectF: func(c *Ctx) (bool, string) {
 			// --retry-stage: форсируем запуск даже при готовом маркере,
 			// иначе запрошенная стадия никогда не перезапустится.
 			if c.O.RetryStage != "" {
 				return false, ""
 			}
-			mark := mode(c.O) + "|graphql|localhost"
+			nodeName := c.O.NodeName
+			if nodeName == "" {
+				nodeName = sanitizeNodeName(c.O.Hostname)
+			}
+			mark := mode(c.O) + "|graphql|" + nodeName
 			b, err := os.ReadFile(marker(c.O))
 			if err == nil && string(b) == mark {
 				return true, "bootstrap уже выполнен (режим " + mode(c.O) + ")"
@@ -873,6 +1208,12 @@ func bootstrapStep() Step {
 			if err := ensureClusterDomains(c, w); err != nil {
 				return err
 			}
+			if err := setNodeDomain(c, w, nodeID); err != nil {
+				return err
+			}
+			if err := syncRenamedNodeDomains(c, w, nodeID); err != nil {
+				return err
+			}
 
 			// --retry-stage: выполняем ТОЛЬКО запрошенную стадию (nodeChain
 			// отфильтрует по RetryStage) и выходим — не трогаем GUI, dbmsChain
@@ -881,31 +1222,18 @@ func bootstrapStep() Step {
 				return nodeChain(c, w, nodeID)
 			}
 
-			// цепочка ноды (ansible, долго) ∥ DBMS/preset (БД-записи, быстро)
-			var wg sync.WaitGroup
-			errs := make([]error, 2)
-			wg.Add(2)
-			go func() { defer wg.Done(); errs[0] = nodeChain(c, w, nodeID) }()
-			go func() { defer wg.Done(); errs[1] = dbmsChain(c, w) }()
-			wg.Wait()
-			for _, e := range errs {
-				if e != nil {
-					return e
-				}
+			// DBMS создаём ДО initNode: иначе reconcile СУБД на init не видит
+			// запись, а dbms.host остаётся localhost. host = localAddress ноды.
+			if err := dbmsChain(c, w, nodeLocalAddress(c)); err != nil {
+				return err
 			}
 
-			// платформа помечает ноду running даже при провале ansible-задач
-			// (jammy: pip-таска падала молча) — проверяем артефакты стадий явно
-			if !outOK(c, "docker ps --format '{{.Names}}' | grep -qx nginx") {
-				return fmt.Errorf("INIT: контейнер nginx не поднялся (см. journalctl -u megapolos-core)")
+			if err := nodeChain(c, w, nodeID); err != nil {
+				return err
 			}
-			if !sys.FileExists(c, c.Ex, "/data/nginx/conf/core.conf") {
-				return fmt.Errorf("PREPARE FOR CORE: нет /data/nginx/conf/core.conf")
+			if err := verifySystemApps(c, w, nodeID); err != nil {
+				return err
 			}
-			if !sys.FileExists(c, c.Ex, "/data/registry/docker-compose.yml") {
-				return fmt.Errorf("INSTALL REGISTRY: нет /data/registry/docker-compose.yml")
-			}
-			fmt.Fprintln(w, "артефакты стадий на месте (nginx-контейнер, core.conf, registry compose)")
 
 			if c.O.GUIApp {
 				if err := deployGUIApp(c, w, nodeID); err != nil {
@@ -913,9 +1241,33 @@ func bootstrapStep() Step {
 				}
 			}
 
-			if err := os.WriteFile(marker(c.O), []byte(mode(c.O)+"|graphql|localhost"), 0o644); err != nil {
+			// Финальный updateNode выполняется ВСЕГДА (даже без GUI): ядро
+			// синхронизирует ingress/registry и применяет reconcile СУБД
+			// (listen_addresses/pg_hba/dbms.host).
+			fmt.Fprintln(w, "финальный updateNode (init:false)…")
+			if _, err := apiQueryLong(c, c.O.Token, "mutation($id: String!) { updateNode(id: $id, init: false, withRebuild: false, containerIds: []) }",
+				map[string]any{"id": nodeID}); err != nil {
+				return fmt.Errorf("финальный updateNode: %w", err)
+			}
+			if err := verifySystemApps(c, w, nodeID); err != nil {
 				return err
 			}
+			if err := verifyRegistryConsistency(c, w); err != nil {
+				return err
+			}
+
+			nodeName := c.O.NodeName
+			if nodeName == "" {
+				nodeName = sanitizeNodeName(c.O.Hostname)
+			}
+			if err := os.WriteFile(marker(c.O), []byte(mode(c.O)+"|graphql|"+nodeName), 0o644); err != nil {
+				return err
+			}
+			apiForMotd := c.O.APIURL
+			if apiForMotd == "" {
+				apiForMotd, _ = clusterSystemDomains(c, w)
+			}
+			_ = os.WriteFile("/etc/motd", []byte(RenderMotd(c.O.Token, apiForMotd, guiURL(c.O))), 0o644)
 			fmt.Fprintf(w, "bootstrap завершён (режим %s)\n", mode(c.O))
 			return nil
 		},

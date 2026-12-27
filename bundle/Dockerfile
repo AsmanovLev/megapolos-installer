@@ -19,9 +19,25 @@ RUN rm -f /etc/apt/apt.conf.d/docker-clean \
 # ---------- 1. базовые пакеты (без nodejs — он ниже, per-distro) ----------
 RUN apt-get update && apt-get install -y --no-install-recommends \
       curl ca-certificates gnupg lsb-release git build-essential python3 \
-      nginx openssl whiptail squashfs-tools docker.io docker-compose-v2 ansible \
+      nginx openssl whiptail squashfs-tools ansible \
       python3-docker python3-passlib python3-cryptography python3-jsondiff \
       python3-venv python3-pip
+
+# ---------- 1.1. Docker CE фиксированной версии (как ставит установщик) ----------
+RUN set -e; install -m 0755 -d /etc/apt/keyrings; \
+    curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc; \
+    chmod a+r /etc/apt/keyrings/docker.asc; \
+    . /etc/os-release; \
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu ${VERSION_CODENAME} stable" \
+      > /etc/apt/sources.list.d/docker.list; \
+    apt-get update; \
+    CE=$(apt-cache madison docker-ce | awk '{print $3}' | grep -F 28.5.2 | head -n1); \
+    CLI=$(apt-cache madison docker-ce-cli | awk '{print $3}' | grep -F 28.5.2 | head -n1); \
+    CT=$(apt-cache madison containerd.io | awk '{print $3}' | grep -F 2.4.2 | head -n1); \
+    apt-get install -y docker-ce="$CE" docker-ce-cli="$CLI" containerd.io="$CT" docker-buildx-plugin; \
+    apt-mark hold docker-ce docker-ce-cli containerd.io; \
+    apt-get remove -y docker-compose-plugin 2>/dev/null || true; \
+    apt-get install -y --no-install-recommends docker-compose-v2
 
 # ---------- 2. node 18 ----------
 # noble: distro nodejs+npm (18.19); jammy: distro даёт node 12 → NodeSource 18
@@ -80,7 +96,7 @@ COPY ansible-collections /out/ansible-collections
 COPY install.sh /out/install.sh
 RUN chmod +x /out/installer /out/install.sh
 
-# ---------- 6. docker-образы (OS-независимы): registry/nginx/node/busybox ----------
+# ---------- 6. docker-образы (OS-независимы): registry/nginx/httpd/node/busybox ----------
 COPY docker /out/docker
 
 # ---------- 7. debs + INFO + squashfs ----------

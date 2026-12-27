@@ -64,6 +64,15 @@ func writeFile(c *Ctx, w io.Writer, path, content string, perm os.FileMode, owne
 	return nil
 }
 
+// writeSecretFile — сохранить секрет в файл 0600 (идемпотентно).
+func writeSecretFile(path, value string, enabled bool) {
+	if !enabled || value == "" {
+		return
+	}
+	_ = os.WriteFile(path, []byte(value+"\n"), 0o600)
+	_ = os.Chmod(path, 0o600)
+}
+
 // npmOffline — флаг --offline для npm, если бандл с кэшем.
 func npmOffline(c *Ctx) string {
 	if c.O.BundleDir == "" {
@@ -220,9 +229,11 @@ func guiURL(o *Opts) string {
 	if !o.GUI {
 		return ""
 	}
-	if o.GUIApp && o.GUIDomain != "" {
-		proto := "https"
-		return proto + "://" + o.GUIDomain + "/"
+	if o.GUIApp {
+		if o.GUIDomain == "" {
+			return ""
+		}
+		return "https://" + o.GUIDomain + "/"
 	}
 	// static nginx: внешний порт неизвестен ядру; показываем LAN IP
 	ip := o.LANIP
@@ -263,8 +274,27 @@ func All(o *Opts) []Step {
 				shTolerant(c, w, "rm -f /etc/nginx/sites-available/megapolos* /etc/nginx/sites-enabled/megapolos*")
 				shTolerant(c, w, "nginx -t 2>/dev/null && systemctl reload nginx 2>/dev/null || true")
 
-				// 3. Останавливаем и удаляем docker-контейнеры платформы
-				shTolerant(c, w, "docker ps -a --filter name=megapolos -q | xargs -r docker rm -f 2>/dev/null || true")
+				// 3. Останавливаем и удаляем docker-контейнеры платформы:
+				// именованные legacy megapolos-* и системные nginx/docker-registry
+				// по меткам megapolos.system=true / megapolos_id.
+				shTolerant(c, w, "docker ps -aq --filter name=megapolos | xargs -r docker rm -f 2>/dev/null || true")
+				shTolerant(c, w, "docker ps -aq --filter label=megapolos.system=true | xargs -r docker rm -f 2>/dev/null || true")
+				shTolerant(c, w, "docker ps -aq --filter label=megapolos_id | xargs -r docker rm -f 2>/dev/null || true")
+
+				// 3a. Данные системных приложений:
+				//   /data/nginx   — конфиги/сертификаты ingress, пересоздаются ядром;
+				//   /data/registry — образы и htpasswd registry; сохраняем при
+				//   обычном --wipe, удаляем только при полном сбросе (--reset-db).
+				if c.O.InstallDir != "" && c.O.InstallDir != "/" {
+					fmt.Fprintln(w, "удаляю /data/nginx (конфиги ingress пересоздаст ядро)")
+					shTolerant(c, w, "rm -rf /data/nginx")
+				}
+				if c.O.ResetDB {
+					fmt.Fprintln(w, "удаляю /data/registry (--reset-db: образы и htpasswd registry)")
+					shTolerant(c, w, "rm -rf /data/registry")
+				} else {
+					fmt.Fprintln(w, "сохраняю /data/registry (для удаления образов используйте --wipe --reset-db)")
+				}
 
 				// 4. Удаляем каталог установки
 				if c.O.InstallDir != "" && c.O.InstallDir != "/" {
@@ -464,9 +494,11 @@ func All(o *Opts) []Step {
 		dbStep(coreDir),
 		npmStep("npm:core", coreDir, "megapolos-core", "package-lock.core.json", "install"),
 		dbMigrateStep(coreDir),
+		configRegistryStep(coreDir),
 		coreConfigStep(coreDir),
 		catalogConfigStep(coreDir),
 		tokenStep(),
+		coreCompatStep(),
 	}
 	if o.NetworkMode != "native" {
 		// Docker Swarm нужен прежнему swarm-рантайму (стек/registry). В native
@@ -491,7 +523,7 @@ func All(o *Opts) []Step {
 			guiBuildStep(guiDir),
 		)
 		if o.GUITLS {
-			steps = append(steps, guiTLSStep(coreDir, guiDir))
+			steps = append(steps, guiTLSStep(guiDir, o.AddSelfNode))
 		}
 	}
 	steps = append(steps, systemdStep(coreDir, guiDir, o.GUI && !o.GUIApp))
@@ -517,7 +549,7 @@ func packagesStep() Step {
 		DetectF: func(c *Ctx) (bool, string) {
 			if nodeOK(c) &&
 				sys.DpkgInstalled(c, c.Ex, fmt.Sprintf("postgresql-%d", c.O.PgMajor)) &&
-				sys.CommandExists(c, c.Ex, "docker") && sys.CommandExists(c, c.Ex, "ansible") &&
+				dockerCEOK(c) && sys.CommandExists(c, c.Ex, "ansible") &&
 				sys.DpkgInstalled(c, c.Ex, "docker-compose-v2") &&
 				sys.DpkgInstalled(c, c.Ex, "python3-docker") && sys.DpkgInstalled(c, c.Ex, "python3-passlib") {
 				return true, "node/postgres/docker/ansible уже на месте"
@@ -589,11 +621,12 @@ func packagesStep() Step {
 			if err := sh(c, w, "systemctl enable --now postgresql"); err != nil {
 				return err
 			}
-			// --- docker + ansible ---
-			// docker-compose-v2: registry платформы поднимается через docker compose
-			if !sys.CommandExists(c, c.Ex, "docker") || !sys.CommandExists(c, c.Ex, "ansible") ||
-				!sys.DpkgInstalled(c, c.Ex, "docker-compose-v2") {
-				if err := sh(c, w, aptCmd+" install docker.io docker-compose-v2 ansible sshpass"); err != nil {
+			// --- docker CE (официальный repo, фиксированная версия) + ansible ---
+			if err := installDockerCE(c, w); err != nil {
+				return err
+			}
+			if !sys.CommandExists(c, c.Ex, "ansible") {
+				if err := sh(c, w, aptCmd+" install ansible sshpass"); err != nil {
 					return err
 				}
 			}
@@ -604,6 +637,161 @@ func packagesStep() Step {
 			return sh(c, w, "systemctl enable --now docker")
 		},
 	}
+}
+
+// Зафиксированные версии Docker Engine: 29.x с containerd-snapshotter
+// периодически теряет Authorization при push (moby/moby#53340).
+const (
+	dockerCESeries     = "28.5.2"
+	containerdIOSeries = "2.4.2"
+)
+
+func dpkgVersion(c *Ctx, pkg string) string {
+	v, err := out(c, "dpkg-query -W -f='${Version}' "+pkg+" 2>/dev/null || true")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(v)
+}
+
+func versionMatchesSeries(v, series string) bool {
+	if v == "" {
+		return false
+	}
+	return strings.Contains(v, ":"+series+"-") || strings.HasPrefix(v, series+"-") ||
+		strings.Contains(v, series)
+}
+
+// dockerCEOK — установлен Docker CE нужной серии, compose v2 на месте.
+func dockerCEOK(c *Ctx) bool {
+	return sys.CommandExists(c, c.Ex, "docker") &&
+		versionMatchesSeries(dpkgVersion(c, "docker-ce"), dockerCESeries) &&
+		versionMatchesSeries(dpkgVersion(c, "docker-ce-cli"), dockerCESeries) &&
+		versionMatchesSeries(dpkgVersion(c, "containerd.io"), containerdIOSeries) &&
+		sys.DpkgInstalled(c, c.Ex, "docker-compose-v2")
+}
+
+// installDockerCE — Docker CE из официального репозитория с фиксацией версии.
+// Если уже установлена другая версия docker-ce — не делаем downgrade/upgrade,
+// а завершаемся ошибкой (как install-ubuntu24-deps.sh в old_fixes).
+func installDockerCE(c *Ctx, w io.Writer) error {
+	ceV := dpkgVersion(c, "docker-ce")
+	cliV := dpkgVersion(c, "docker-ce-cli")
+	containerdV := dpkgVersion(c, "containerd.io")
+
+	if ceV != "" || cliV != "" {
+		if !versionMatchesSeries(ceV, dockerCESeries) || !versionMatchesSeries(cliV, dockerCESeries) {
+			return fmt.Errorf("установлен Docker другой версии: docker-ce=%s docker-ce-cli=%s; требуется %s. "+
+				"Установщик не делает downgrade/upgrade — приведите версию вручную", ceV, cliV, dockerCESeries)
+		}
+		if containerdV != "" && !versionMatchesSeries(containerdV, containerdIOSeries) {
+			return fmt.Errorf("установлен containerd.io=%s, требуется %s. "+
+				"Установщик не делает downgrade/upgrade — приведите версию вручную", containerdV, containerdIOSeries)
+		}
+		if !dockerCEOK(c) {
+			// версии совпали, но не хватает compose/containerd — доберём ниже
+			fmt.Fprintf(w, "Docker CE %s уже установлен — дополняю недостающие пакеты\n", dockerCESeries)
+		} else {
+			fmt.Fprintf(w, "Docker CE %s уже установлен\n", dockerCESeries)
+			// всё равно гарантируем hold и отсутствие конфликта compose
+			shTolerant(c, w, "apt-mark hold docker-ce docker-ce-cli containerd.io >/dev/null")
+			if sys.DpkgInstalled(c, c.Ex, "docker-compose-plugin") {
+				shTolerant(c, w, aptCmd+" remove docker-compose-plugin")
+			}
+			if !sys.DpkgInstalled(c, c.Ex, "docker-compose-v2") {
+				shTolerant(c, w, aptCmd+" install docker-compose-v2")
+			}
+			return nil
+		}
+	} else if sys.CommandExists(c, c.Ex, "docker") || sys.DpkgInstalled(c, c.Ex, "docker.io") {
+		// конфликтующий пакет дистрибутива — снимаем перед установкой CE
+		fmt.Fprintln(w, "удаляю docker.io (нужен Docker CE из официального репозитория)")
+		shTolerant(c, w, aptCmd+" remove docker.io docker-compose docker-compose-v2 containerd runc")
+	}
+
+	// официальный репозиторий Docker
+	if err := sh(c, w, "install -m 0755 -d /etc/apt/keyrings"); err != nil {
+		return err
+	}
+	if !sys.FileExists(c, c.Ex, "/etc/apt/keyrings/docker.asc") {
+		if err := sh(c, w, `. /etc/os-release; if [ "${ID:-ubuntu}" = "debian" ]; then `+
+			`curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc; `+
+			`else curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc; fi`); err != nil {
+			return fmt.Errorf("ключ Docker repo: %w", err)
+		}
+	}
+	shTolerant(c, w, "chmod a+r /etc/apt/keyrings/docker.asc")
+	// sources.list формируем по фактическому дистрибутиву
+	if err := sh(c, w, `. /etc/os-release; CODENAME="${VERSION_CODENAME:-}"; ID="${ID:-ubuntu}"; `+
+		`if [ "$ID" = "debian" ]; then URL="https://download.docker.com/linux/debian"; else URL="https://download.docker.com/linux/ubuntu"; fi; `+
+		`echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] $URL $CODENAME stable" `+
+		`> /etc/apt/sources.list.d/docker.list`); err != nil {
+		return err
+	}
+	aptUpdate(c, w)
+
+	// подбираем доступную версию нужной серии
+	pick := func(pkg, series string) string {
+		s, err := out(c, fmt.Sprintf("apt-cache madison %s 2>/dev/null | awk '{print $3}' | grep -F %s | head -n1", pkg, shellQuote(series)))
+		if err != nil {
+			return ""
+		}
+		return strings.TrimSpace(s)
+	}
+	if ceV == "" {
+		ceV = pick("docker-ce", dockerCESeries)
+		if ceV == "" {
+			return fmt.Errorf("в Docker repo нет docker-ce версии %s", dockerCESeries)
+		}
+	}
+	installCeV := ceV
+	if cliV == "" {
+		cliV = pick("docker-ce-cli", dockerCESeries)
+		if cliV == "" {
+			cliV = installCeV
+		}
+	}
+	if containerdV == "" {
+		containerdV = pick("containerd.io", containerdIOSeries)
+		if containerdV == "" {
+			return fmt.Errorf("в Docker repo нет containerd.io версии %s", containerdIOSeries)
+		}
+	}
+	args := []string{}
+	if !versionMatchesSeries(dpkgVersion(c, "docker-ce"), dockerCESeries) {
+		args = append(args, "docker-ce="+installCeV)
+	}
+	if !versionMatchesSeries(dpkgVersion(c, "docker-ce-cli"), dockerCESeries) {
+		args = append(args, "docker-ce-cli="+cliV)
+	}
+	if !versionMatchesSeries(dpkgVersion(c, "containerd.io"), containerdIOSeries) {
+		args = append(args, "containerd.io="+containerdV)
+	}
+	if len(args) > 0 {
+		if err := sh(c, w, aptCmd+" install "+strings.Join(args, " ")); err != nil {
+			return err
+		}
+	}
+	if !sys.DpkgInstalled(c, c.Ex, "docker-buildx-plugin") {
+		shTolerant(c, w, aptCmd+" install docker-buildx-plugin")
+	}
+	if err := sh(c, w, "apt-mark hold docker-ce docker-ce-cli containerd.io"); err != nil {
+		return err
+	}
+	// docker-compose-plugin конфликтует с docker-compose-v2
+	if sys.DpkgInstalled(c, c.Ex, "docker-compose-plugin") {
+		fmt.Fprintln(w, "удаляю конфликтующий docker-compose-plugin (оставляю docker-compose-v2)")
+		shTolerant(c, w, aptCmd+" remove docker-compose-plugin")
+	}
+	if !sys.DpkgInstalled(c, c.Ex, "docker-compose-v2") {
+		if err := sh(c, w, aptCmd+" install docker-compose-v2"); err != nil {
+			return err
+		}
+	}
+	if !dockerCEOK(c) {
+		return fmt.Errorf("Docker CE не установился в ожидаемой версии %s", dockerCESeries)
+	}
+	return sh(c, w, "docker --version && systemctl enable --now docker")
 }
 
 // userStep: сервисный юзер megapolos.
@@ -712,6 +900,9 @@ func dbMigrateStep(coreDir string) StepFunc {
 		// .is_default, таблицы хэш-модели версий из миграции 031) проскакивали
 		// и падали уже на createConfiguration / createAppVersion.
 		DetectF: func(c *Ctx) (bool, string) {
+			if err := verifyMigrationRegistry(c, coreDir); err != nil {
+				return false, err.Error()
+			}
 			if err := assertSchemaSentinels(c); err != nil {
 				return false, err.Error()
 			}
@@ -721,36 +912,32 @@ func dbMigrateStep(coreDir string) StepFunc {
 			return true, "схема актуальна"
 		},
 		RunF: func(c *Ctx, w io.Writer) error {
-			// Legacy-shim: дамп создаёт нативный enum image_status и дефолт
-			// image.status = 'not_exist'::image_status. Текущий entity описывает
-			// @Enum как text+CHECK, поэтому mikro-orm пытается DROP TYPE, но
-			// дефолт держит зависимость (2BP01). Снимаем дефолт — schema:update
-			// удалит тип и сам восстановит дефолт уже как text. Идемпотентно:
-			// если типа нет — no-op.
-			enumExists := fmt.Sprintf("sudo -u postgres psql -d %s -tAc \"SELECT 1 FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace WHERE t.typtype='e' AND t.typname='image_status' AND n.nspname='public'\" | grep -q 1", c.O.DBName)
-			if outOK(c, enumExists) {
+			if err := verifyMigrationRegistry(c, coreDir); err != nil {
+				return err
+			}
+			// Схему ведёт реестр версионированных миграций. Безусловный
+			// mikro-orm schema:update отключён: он маскирует отсутствующие
+			// миграции и может менять/удалять колонки по текущим entity.
+			if c.O.SchemaUpdate {
+				fmt.Fprintln(w, "WARN: --schema-update включён — выполняю mikro-orm schema:update перед миграциями")
+				enumExists := fmt.Sprintf("sudo -u postgres psql -d %s -tAc \"SELECT 1 FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace WHERE t.typtype='e' AND t.typname='image_status' AND n.nspname='public'\" | grep -q 1", c.O.DBName)
+				if outOK(c, enumExists) {
+					if err := c.Ex.Run(c, sys.RunOpts{
+						Cmd: fmt.Sprintf("sudo -u postgres psql -d %s -c \"ALTER TABLE image ALTER COLUMN status DROP DEFAULT\"", c.O.DBName),
+					}, w); err != nil {
+						fmt.Fprintf(w, "WARN: не удалось снять legacy-дефолт image.status: %v\n", err)
+					}
+				}
 				if err := c.Ex.Run(c, sys.RunOpts{
-					Cmd: fmt.Sprintf("sudo -u postgres psql -d %s -c \"ALTER TABLE image ALTER COLUMN status DROP DEFAULT\"", c.O.DBName),
+					Cmd: "npx mikro-orm schema:update --run", Dir: coreDir, User: c.O.SvcUser,
 				}, w); err != nil {
-					fmt.Fprintf(w, "WARN: не удалось снять legacy-дефолт image.status: %v\n", err)
+					fmt.Fprintf(w, "WARN: schema:update завершился с ошибкой (часть операций могла примениться): %v\n", err)
 				}
 			}
-			if err := c.Ex.Run(c, sys.RunOpts{
-				Cmd: "npx mikro-orm schema:update --run", Dir: coreDir, User: c.O.SvcUser,
-			}, w); err != nil {
-				fmt.Fprintf(w, "WARN: schema:update завершился с ошибкой (часть операций могла примениться): %v\n", err)
-			}
-			// Инкрементальные миграции install/0NN-*.sql: schema:update не создаёт
-			// M2M-pivot (app_module_version и др.), а раньше их не применял никто.
-			// Реестр (migrations.go) пропускает уже применённые (и проверяет,
-			// что их объекты физически на месте), остальные выполняет по порядку.
+			// Инкрементальные миграции install/0NN-*.sql по реестру.
 			if err := applyPendingMigrations(c, w, coreDir); err != nil {
 				return fmt.Errorf("миграции схемы: %w", err)
 			}
-			// fail-fast: bootstrap сразу после этого шага пишет AppModuleVersion
-			// (createAppVersion). На неполной схеме это «отношение … не существует»
-			// уже в середине деплоя GUI — лучше упасть здесь и с понятной причиной.
-			// Проверяются все объекты реестра миграций.
 			return assertSchemaSentinels(c)
 		},
 	}
@@ -764,6 +951,9 @@ func dbStep(coreDir string) StepFunc {
 			if !outOK(c, fmt.Sprintf("sudo -u postgres psql -tAc \"SELECT 1 FROM pg_roles WHERE rolname='%s'\" | grep -q 1", c.O.DBUser)) {
 				return false, ""
 			}
+			if outOK(c, fmt.Sprintf("sudo -u postgres psql -tAc \"SELECT 1 FROM pg_roles WHERE rolname='%s' AND rolsuper\" | grep -q 1", c.O.DBUser)) {
+				return false, "роль БД SUPERUSER — сужаю права до CREATEDB/CREATEROLE"
+			}
 			if !outOK(c, fmt.Sprintf("sudo -u postgres psql -tAc \"SELECT 1 FROM pg_database WHERE datname='%s'\" | grep -q 1", c.O.DBName)) {
 				return false, ""
 			}
@@ -774,13 +964,17 @@ func dbStep(coreDir string) StepFunc {
 			return false, ""
 		},
 		RunF: func(c *Ctx, w io.Writer) error {
+			// Роль ядра: без SUPERUSER, но с CREATEDB/CREATEROLE — драйвер
+			// СУБД ядра сам создаёт базы и пользователей приложений.
+			// Миграции/дамп выполняются отдельно от postgres (sudo -u postgres).
 			if !outOK(c, fmt.Sprintf("sudo -u postgres psql -tAc \"SELECT 1 FROM pg_roles WHERE rolname='%s'\" | grep -q 1", c.O.DBUser)) {
-				if err := sh(c, w, fmt.Sprintf("sudo -u postgres psql -c \"CREATE ROLE %s SUPERUSER LOGIN PASSWORD '%s'\"", c.O.DBUser, c.O.DBPass)); err != nil {
+				if err := sh(c, w, fmt.Sprintf("sudo -u postgres psql -c \"CREATE ROLE %s LOGIN CREATEDB CREATEROLE NOSUPERUSER PASSWORD '%s'\"", c.O.DBUser, c.O.DBPass)); err != nil {
 					return err
 				}
-			}
-			if err := sh(c, w, fmt.Sprintf("sudo -u postgres psql -c \"ALTER ROLE %s PASSWORD '%s'\"", c.O.DBUser, c.O.DBPass)); err != nil {
-				return err
+			} else {
+				if err := sh(c, w, fmt.Sprintf("sudo -u postgres psql -c \"ALTER ROLE %s LOGIN CREATEDB CREATEROLE NOSUPERUSER PASSWORD '%s'\"", c.O.DBUser, c.O.DBPass)); err != nil {
+					return err
+				}
 			}
 			if !outOK(c, fmt.Sprintf("sudo -u postgres psql -tAc \"SELECT 1 FROM pg_database WHERE datname='%s'\" | grep -q 1", c.O.DBName)) {
 				if err := sh(c, w, fmt.Sprintf("sudo -u postgres createdb -O %s %s", c.O.DBUser, c.O.DBName)); err != nil {
@@ -932,10 +1126,89 @@ func guiBuildStep(guiDir string) Step {
 	}
 }
 
+// configRegistryStep: пароль существующего DockerRegistry читаем ДО рендера
+// config.json (а существующий config.json приводим к паролю из БД с бэкапом).
+// Ядро (SystemAppService.ensureRegistryProfile) синхронизирует учётку registry
+// из config.json, поэтому пароль config и БД/htpasswd должны совпадать.
+func configRegistryStep(coreDir string) Step {
+	cfgPath := filepath.Join(coreDir, "config", "config.json")
+	readCfgPass := func() (string, bool) {
+		b, err := os.ReadFile(cfgPath)
+		if err != nil {
+			return "", false
+		}
+		var m map[string]any
+		if json.Unmarshal(b, &m) != nil {
+			return "", false
+		}
+		v, _ := m["registryPassword"].(string)
+		return strings.TrimSpace(v), true
+	}
+	dbPass := func(c *Ctx) string {
+		if !psqlTrue(c, "SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name='docker_registry' LIMIT 1") {
+			return ""
+		}
+		s, err := psqlQ(c, "SELECT password FROM docker_registry WHERE is_default IS TRUE AND password IS NOT NULL AND password <> '' LIMIT 1")
+		if err != nil || strings.TrimSpace(s) == "" {
+			s, _ = psqlQ(c, "SELECT password FROM docker_registry WHERE password IS NOT NULL AND password <> '' LIMIT 1")
+		}
+		return strings.TrimSpace(s)
+	}
+	return StepFunc{
+		N: "config:registry", D: []string{"db"},
+		DetectF: func(c *Ctx) (bool, string) {
+			p := dbPass(c)
+			if p == "" {
+				return true, "существующий DockerRegistry не найден"
+			}
+			cfgPass, cfgExists := readCfgPass()
+			if cfgExists && cfgPass == p && c.O.RegistryPassword == p {
+				return true, "пароль registry совпадает с БД и config.json"
+			}
+			return false, ""
+		},
+		RunF: func(c *Ctx, w io.Writer) error {
+			p := dbPass(c)
+			if p == "" {
+				return nil
+			}
+			if p != c.O.RegistryPassword {
+				c.O.RegistryPassword = p
+				fmt.Fprintln(w, "найден существующий DockerRegistry — использую его пароль из БД")
+				writeSecretFile("/root/megapolos-registry-password.txt", p, true)
+			}
+			cfgPass, cfgExists := readCfgPass()
+			if cfgExists && cfgPass != p {
+				cur, err := os.ReadFile(cfgPath)
+				if err != nil {
+					return err
+				}
+				var m map[string]any
+				if err := json.Unmarshal(cur, &m); err != nil {
+					return fmt.Errorf("config.json не разобран (%s): %w", cfgPath, err)
+				}
+				if err := sh(c, w, fmt.Sprintf("cp -p %s %s.bak", cfgPath, cfgPath)); err != nil {
+					return err
+				}
+				m["registryPassword"] = p
+				b, err := json.MarshalIndent(m, "", "  ")
+				if err != nil {
+					return err
+				}
+				if err := writeFile(c, w, cfgPath, string(b)+"\n", 0o600, c.O.SvcUser+":"+c.O.SvcUser); err != nil {
+					return err
+				}
+				fmt.Fprintln(w, "registryPassword в config.json приведён к паролю из БД")
+			}
+			return nil
+		},
+	}
+}
+
 // coreConfigStep: config/config.json ядра (только если отсутствует).
 func coreConfigStep(coreDir string) Step {
 	return StepFunc{
-		N: "config:core", D: []string{"clone:megapolos-core"},
+		N: "config:core", D: []string{"clone:megapolos-core", "config:registry"},
 		DetectF: func(c *Ctx) (bool, string) {
 			if sys.FileExists(c, c.Ex, filepath.Join(coreDir, "config", "config.json")) {
 				return true, "config.json уже есть"
@@ -943,10 +1216,37 @@ func coreConfigStep(coreDir string) Step {
 			return false, ""
 		},
 		RunF: func(c *Ctx, w io.Writer) error {
+			nm := c.O.NodeMetrics
+			if nm.IntervalMs == 0 && nm.BatchSize == 0 && !nm.Enabled {
+				nm = NodeMetricsConfig{Enabled: true, IntervalMs: 60000, BatchSize: 5}
+			}
+			if nm.IntervalMs <= 0 {
+				nm.IntervalMs = 60000
+			}
+			if nm.BatchSize <= 0 {
+				nm.BatchSize = 5
+			}
 			return writeFile(c, w, filepath.Join(coreDir, "config", "config.json"),
-				RenderCoreConfig(c.O.Secret, c.O.DBUser, c.O.DBPass, c.O.DBName, c.O.Debug, c.O.InternalCertificates,
-					c.O.NetworkMode, c.O.NetworkPool, c.O.NodeSubnetPrefix,
-					c.O.CatalogURL, c.O.CatalogServiceKey, c.O.RegistryPassword),
+				RenderCoreConfigFull(CoreConfig{
+					Secret: c.O.Secret, DBUser: c.O.DBUser, DBPass: c.O.DBPass, DBName: c.O.DBName,
+					Debug: c.O.Debug, InternalCertificates: c.O.InternalCertificates,
+					NetworkMode: c.O.NetworkMode, NetworkPool: c.O.NetworkPool,
+					NodeSubnetPrefix:  c.O.NodeSubnetPrefix,
+					NetworkReserved:   c.O.NetworkReserved,
+					VPNPool:           c.O.VPNPool,
+					VPNSubnetPrefix:   c.O.VPNSubnetPrefix,
+					VPNUseVti:         c.O.VPNUseVti,
+					LeaveSwarm:        c.O.LeaveSwarm,
+					LeEmail:           c.O.LeEmail,
+					LeStaging:         c.O.LeStaging,
+					AcmeWebroot:       c.O.AcmeWebroot,
+					CADir:             c.O.CADir,
+					NodeMetrics:       nm,
+					CatalogURL:        c.O.CatalogURL,
+					CatalogServiceKey: c.O.CatalogServiceKey,
+					RegistryPassword:  c.O.RegistryPassword,
+					RegistryContainer: "docker-registry",
+				}),
 				0o600, c.O.SvcUser+":"+c.O.SvcUser)
 		},
 	}
@@ -1147,16 +1447,22 @@ func systemdStep(coreDir, guiDir string, gui bool) Step {
 
 var tokenRe = regexp.MustCompile(`token: '(eyJ[A-Za-z0-9_.\-]+)`)
 
-// guiTLSStep: HTTPS для GUI. Сертификат подписан Megapolos Root CA (тот же CA,
-// что платформа выдаёт на инстансы) — импортировал CA в браузер,
-// доверяешь и GUI, и приложениям. :80 остаётся открытым.
-func guiTLSStep(coreDir, guiDir string) Step {
-	const crtPath, keyPath = "/etc/megapolos/gui.crt", "/etc/megapolos/gui.key"
-	caDir := filepath.Join(coreDir, "data", "ca")
+// guiTLSStep (static GUI, legacy): HTTPS для GUI сертификатом ноды, который
+// выпускает ядро (SAN содержит LAN-адрес). Локальная подпись ключом CA
+// убрана: приватный ключ CA на ноде не используется.
+func guiTLSStep(guiDir string, selfNode bool) Step {
+	const crtPath, keyPath = "/data/nginx/ssl/megapolos-node.crt", "/data/nginx/ssl/megapolos-node.key"
+	deps := []string{"token"}
+	if selfNode {
+		deps = []string{"bootstrap"}
+	}
 	return StepFunc{
-		N: "gui:tls", D: []string{"token"},
+		N: "gui:tls", D: deps,
 		DetectF: func(c *Ctx) (bool, string) {
 			if _, err := os.Stat(crtPath); err != nil {
+				return false, ""
+			}
+			if _, err := os.Stat(keyPath); err != nil {
 				return false, ""
 			}
 			site, err := os.ReadFile("/etc/nginx/sites-available/megapolos-gui")
@@ -1166,33 +1472,84 @@ func guiTLSStep(coreDir, guiDir string) Step {
 			if !outOK(c, "systemctl is-active -q nginx") {
 				return false, ""
 			}
-			return true, "HTTPS для GUI настроен"
+			return true, "HTTPS для GUI настроен (сертификат ядра)"
 		},
 		RunF: func(c *Ctx, w io.Writer) error {
-			// CA лениво генерится ядром — дёргаем endpoint, чтобы гарантировать
-			if _, err := os.Stat(filepath.Join(caDir, "ca.key")); err != nil {
-				shTolerant(c, w, "curl -s -o /dev/null http://127.0.0.1:5100/api/ca/download")
+			if !selfNode {
+				return fmt.Errorf("HTTPS static GUI требует bootstrap self-ноды: сертификат GUI выпускает ядро")
 			}
-			if _, err := os.Stat(filepath.Join(caDir, "ca.key")); err != nil {
-				return fmt.Errorf("Megapolos Root CA не найден в %s (ядро уже поднялось?)", caDir)
+			if _, err := os.Stat(crtPath); err != nil {
+				return fmt.Errorf("сертификат ноды не найден в %s — bootstrap/PREPARE FOR CORE не выполнен?", crtPath)
 			}
-			san := "DNS:localhost,DNS:gui." + c.O.BaseDomain + ",IP:127.0.0.1"
-			if c.O.LANIP != "" {
-				san += ",IP:" + c.O.LANIP
+			if _, err := os.Stat(keyPath); err != nil {
+				return fmt.Errorf("ключ сертификата ноды не найден в %s", keyPath)
 			}
-			if err := sh(c, w, "mkdir -p /etc/megapolos && "+
-				"openssl genrsa -out "+keyPath+" 2048 && chmod 600 "+keyPath+" && "+
-				"openssl req -new -key "+keyPath+" -out /tmp/gui.csr -subj '/CN=megapolos-gui' -addext 'subjectAltName="+san+"' && "+
-				"openssl x509 -req -in /tmp/gui.csr -CA "+filepath.Join(caDir, "ca.crt")+" -CAkey "+filepath.Join(caDir, "ca.key")+" "+
-				"-CAcreateserial -out "+crtPath+" -days 825 -copy_extensions copyall && rm -f /tmp/gui.csr"); err != nil {
-				return err
-			}
-			fmt.Fprintf(w, "сертификат GUI подписан Megapolos CA (SAN: %s)\n", san)
 			if err := writeFile(c, w, "/etc/nginx/sites-available/megapolos-gui",
 				RenderNginxSiteTLS(filepath.Join(guiDir, "build"), crtPath, keyPath), 0o644, ""); err != nil {
 				return err
 			}
+			fmt.Fprintf(w, "static GUI HTTPS использует сертификат ноды от ядра (%s)\n", crtPath)
 			return sh(c, w, "nginx -t && systemctl reload nginx")
+		},
+	}
+}
+
+// coreCompatStep — проверка, что клонированный core поддерживает нужные
+// GraphQL-запросы/мутации (systemApps/webServers/reconcileSystemApp и др.).
+// Иначе установка падает уже в середине bootstrap с непонятной ошибкой.
+func coreCompatStep() Step {
+	return StepFunc{
+		N: "core:compat", D: []string{"token"},
+		DetectF: func(c *Ctx) (bool, string) { return false, "" },
+		RunF: func(c *Ctx, w io.Writer) error {
+			if c.O.Token == "" {
+				return fmt.Errorf("core:compat: нет токена")
+			}
+			query := `{ __schema {
+				queryType { fields { name } }
+				mutationType { fields { name } }
+			} }`
+			data, err := apiQueryWait(c, w, c.O.Token, query, nil)
+			if err != nil {
+				return fmt.Errorf("core:compat: introspection: %w", err)
+			}
+			var parsed struct {
+				Schema struct {
+					QueryType struct {
+						Fields []struct{ Name string } `json:"fields"`
+					} `json:"queryType"`
+					MutationType struct {
+						Fields []struct{ Name string } `json:"fields"`
+					} `json:"mutationType"`
+				} `json:"__schema"`
+			}
+			if err := json.Unmarshal(data, &parsed); err != nil {
+				return fmt.Errorf("core:compat: разбор introspection: %w", err)
+			}
+			have := map[string]bool{}
+			for _, f := range parsed.Schema.QueryType.Fields {
+				have["q:"+f.Name] = true
+			}
+			for _, f := range parsed.Schema.MutationType.Fields {
+				have["m:"+f.Name] = true
+			}
+			required := []string{
+				"q:systemApps", "q:systemApp", "q:webServers",
+				"m:reconcileSystemApp", "m:ensureClusterDomains",
+				"m:initNode", "m:prepareNodeForCore", "m:installRegistryToNode",
+				"m:updateNode",
+			}
+			var missing []string
+			for _, r := range required {
+				if !have[r] {
+					missing = append(missing, r[2:])
+				}
+			}
+			if len(missing) > 0 {
+				return fmt.Errorf("core несовместим с установщиком: нет GraphQL %s — обновите --core-ref", strings.Join(missing, ", "))
+			}
+			fmt.Fprintln(w, "совместимость core проверена (systemApps/webServers/системные стадии)")
+			return nil
 		},
 	}
 }

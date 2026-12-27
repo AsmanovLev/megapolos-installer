@@ -43,6 +43,9 @@ type migration struct {
 	ExpectTable string
 	// ExpectColumn — опционально: table.column, которое должно существовать.
 	ExpectColumn string
+	// ExpectTables/ExpectColumns — дополнительные объекты миграции.
+	ExpectTables  []string
+	ExpectColumns []string
 }
 
 // migrations — реестр в порядке применения. Список начинается с 026:
@@ -169,6 +172,54 @@ var migrations = []migration{
 		Sentinel:     colSentinel("cluster_settings", "local_api_domain_id"),
 		ExpectColumn: "cluster_settings.local_api_domain_id",
 	},
+	{
+		Name:         "045-add-dbms-config-hash.sql",
+		Sentinel:     colSentinel("dbms", "config_hash"),
+		ExpectColumn: "dbms.config_hash",
+	},
+	{
+		// Системные приложения registry/ingress: system_unique_key, поля
+		// контейнера, web_server.node_id, health/specHash профилей.
+		Name:         "046-system-applications.sql",
+		Sentinel:     colSentinels([]string{"app.system_unique_key", "container.docker_name", "web_server.node_id"}),
+		ExpectTable:  "web_server",
+		ExpectColumn: "app.system_unique_key",
+		ExpectTables: []string{"web_server"},
+		ExpectColumns: []string{
+			"container.docker_name", "container.labels", "container.spec_hash",
+			"container_volume.is_read_only", "web_server.node_id",
+			"docker_registry.config_hash", "docker_registry.health_status",
+		},
+	},
+	{
+		// Межнодовый overlay, VTEP-поля нод, связь на container_port.
+		Name:          "047-inter-node-overlay.sql",
+		Sentinel:      colSentinels([]string{"network_overlay.type", "node.overlay_address", "internal_network_connection.to_container_port_id"}),
+		ExpectTable:   "network_overlay",
+		ExpectColumn:  "node.overlay_address",
+		ExpectColumns: []string{"internal_network_connection.to_container_port_id"},
+	},
+	{
+		// У доменных портов/контейнеров не должно быть outer_port. Идемпотентна.
+		Name:     "048-zero-domain-outer-ports.sql",
+		Sentinel: "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM container_port WHERE domain_id IS NOT NULL AND outer_port IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM container WHERE domain_id IS NOT NULL AND outer_port IS NOT NULL)",
+	},
+}
+
+// colSentinels — SQL-проверка существования набора колонок table.column.
+// Возвращает строку только если все колонки уже есть.
+func colSentinels(cols []string) string {
+	var parts []string
+	for _, c := range cols {
+		p := strings.SplitN(c, ".", 2)
+		if len(p) != 2 {
+			continue
+		}
+		parts = append(parts, fmt.Sprintf(
+			"EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='%s' AND column_name='%s')",
+			p[0], p[1]))
+	}
+	return "SELECT 1 WHERE " + strings.Join(parts, " AND ")
 }
 
 // colSentinel — SQL-проверка существования колонки.
@@ -287,16 +338,24 @@ func migrationPath(c *Ctx, coreDir, name string) string {
 // migrationObjectsPresent — все ожидаемые объекты миграции физически есть.
 // Для миграций без Expect* (данные) считается, что проверять нечего.
 func migrationObjectsPresent(c *Ctx, m migration) bool {
+	tables := append([]string{}, m.ExpectTables...)
 	if m.ExpectTable != "" {
+		tables = append(tables, m.ExpectTable)
+	}
+	for _, table := range tables {
 		q := fmt.Sprintf(
 			"SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name='%s' LIMIT 1",
-			m.ExpectTable)
+			table)
 		if !psqlTrue(c, q) {
 			return false
 		}
 	}
+	cols := append([]string{}, m.ExpectColumns...)
 	if m.ExpectColumn != "" {
-		parts := strings.SplitN(m.ExpectColumn, ".", 2)
+		cols = append(cols, m.ExpectColumn)
+	}
+	for _, col := range cols {
+		parts := strings.SplitN(col, ".", 2)
 		q := fmt.Sprintf(
 			"SELECT 1 FROM information_schema.columns WHERE table_name='%s' AND column_name='%s' LIMIT 1",
 			parts[0], parts[1])
@@ -305,6 +364,52 @@ func migrationObjectsPresent(c *Ctx, m migration) bool {
 		}
 	}
 	return true
+}
+
+// verifyMigrationRegistry — набор install/0*.sql в клоне ядра (начиная с 026)
+// должен совпадать с реестром установщика. Неизвестная миграция означает, что
+// установщик старше клонированного core и схема останется неполной.
+func verifyMigrationRegistry(c *Ctx, coreDir string) error {
+	installDir := filepath.Join(coreDir, "install")
+	if !sys.FileExists(c, c.Ex, installDir) {
+		return nil
+	}
+	out, err := out(c, "ls -1 "+installDir+"/0*.sql 2>/dev/null || true")
+	if err != nil {
+		return nil
+	}
+	known := make(map[string]bool, len(migrations))
+	for _, m := range migrations {
+		known[m.Name] = true
+	}
+	seen := make(map[string]bool)
+	var unknown []string
+	for _, line := range strings.Split(out, "\n") {
+		name := strings.TrimSpace(filepath.Base(strings.TrimSpace(line)))
+		if name == "" || !strings.HasSuffix(name, ".sql") {
+			continue
+		}
+		// 001..025 — часть снапшота newpostgresql.sql, в реестре их нет.
+		if len(name) < 3 || name[:3] < "026" {
+			continue
+		}
+		seen[name] = true
+		if !known[name] {
+			unknown = append(unknown, name)
+		}
+	}
+	if len(unknown) > 0 {
+		sort.Strings(unknown)
+		return fmt.Errorf("в core есть миграции, неизвестные установщику: %s\n"+
+			"Обновите установщик (megapolos-installer) или укажите совместимый --core-ref",
+			strings.Join(unknown, ", "))
+	}
+	for _, m := range migrations {
+		if !seen[m.Name] {
+			return fmt.Errorf("миграция реестра %s отсутствует в %s/install", m.Name, coreDir)
+		}
+	}
+	return nil
 }
 
 // applyPendingMigrations — прогоняет миграции реестра по порядку.
@@ -378,21 +483,29 @@ func applyPendingMigrations(c *Ctx, w io.Writer, coreDir string) error {
 func assertSchemaSentinels(c *Ctx) error {
 	var missing []string
 	for _, m := range migrations {
+		tables := append([]string{}, m.ExpectTables...)
 		if m.ExpectTable != "" {
+			tables = append(tables, m.ExpectTable)
+		}
+		for _, table := range tables {
 			q := fmt.Sprintf(
 				"SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name='%s' LIMIT 1",
-				m.ExpectTable)
+				table)
 			if !psqlTrue(c, q) {
-				missing = append(missing, "таблица "+m.ExpectTable)
+				missing = append(missing, "таблица "+table)
 			}
 		}
+		cols := append([]string{}, m.ExpectColumns...)
 		if m.ExpectColumn != "" {
-			parts := strings.SplitN(m.ExpectColumn, ".", 2)
+			cols = append(cols, m.ExpectColumn)
+		}
+		for _, col := range cols {
+			parts := strings.SplitN(col, ".", 2)
 			q := fmt.Sprintf(
 				"SELECT 1 FROM information_schema.columns WHERE table_name='%s' AND column_name='%s' LIMIT 1",
 				parts[0], parts[1])
 			if !psqlTrue(c, q) {
-				missing = append(missing, "колонка "+m.ExpectColumn)
+				missing = append(missing, "колонка "+col)
 			}
 		}
 	}

@@ -33,7 +33,8 @@ sudo /mnt/megapolos-bundle/installer --no-tui --yes   # headless
 ## Режимы
 
 - TUI-визард (по умолчанию при наличии терминала): источник репо, ветки/коммиты,
-  API URL, devMode, базовый домен, GUI on/off, standalone, self-node.
+  API URL, базовый домен, GUI (`app` — основной режим, `static` — legacy),
+  standalone, self-node, имя/домен ноды, VPN/ACME/метрики.
 - Headless: всё через флаги (`megapolos-installer --help`), env `MEGAPOLOS_*`.
 - Идемпотентен: повторный прогон пропускает сделанное (с причинами skip).
 - При обнаружении существующей установки — интерактивный выбор:
@@ -46,15 +47,24 @@ sudo /mnt/megapolos-bundle/installer --no-tui --yes   # headless
 ## Ключевые флаги
 
 - `--standalone` — независимый деплой: 1 нода, GUI как приложение платформы,
-  домены из `--base-domain`, автоматически включает `--dev-mode` (self-signed
-  Megapolos Root CA, certbot/Let's Encrypt не запускается).
-- `--api-url=https://<host>:5104` — адрес API для GUI (попадает в
-  `/config/config.json` как `MEGAPOLOS_SERVER`). Должен быть HTTPS и **покрыт
-  сертификатом**. В standalone по умолчанию `https://<base-domain>:5104`.
-- `--base-domain` — базовый домен (`gui.<base-domain>`, API `https://<base>:5104`).
-- `--gui-domain`, `--gui`, `--gui-app`, `--gui-tls` — домен/режим GUI.
-- `--wipe` — удалить предыдущую установку; `--reset-db` — дополнительно БД и роль.
-  Полный сброс запомненных настроек — `sudo rm -rf /var/lib/megapolos`.
+  домены из `--base-domain`; для локальных доменов используются внутренние
+  сертификаты Megapolos Root CA (`--internal-certificates` для публичного домена).
+- `--api-url` — явный адрес API для GUI (попадает в `/config/config.json` как
+  `MEGAPOLOS_SERVER`). Если не задан, используется API-домен из
+  `cluster_settings` (`api.<node>.<base>` / `api.<local-root>`); fallback `:5104`
+  больше не используется.
+- `--base-domain` — базовый домен; домены ноды (`<node>.<base>`), API/GUI и
+  registry создаются ядром через `ensureClusterDomains`. Домен GUI берётся из
+  `cluster_settings` (единый источник).
+- `--node-name`, `--node-domain` — имя и домен core-ноды (по умолчанию имя из
+  hostname, домен `<node>.<base>`).
+- `--gui-domain`, `--gui`, `--gui-app`, `--gui-tls` — домен/режим GUI. `static`
+  GUI — legacy-режим (собственный nginx :8080/:4443, HTTPS сертификатом ноды от
+  ядра); основной режим — `--gui-app` (приложение платформы через домен).
+- `--wipe` — удалить предыдущую установку, включая системные контейнеры `nginx` и
+  `docker-registry` по меткам `megapolos.system`/`megapolos_id`, и `/data/nginx`;
+  `/data/registry` сохраняется. `--reset-db` — дополнительно удаляет БД, роль и
+  `/data/registry`. Полный сброс запомненных настроек — `sudo rm -rf /var/lib/megapolos`.
 - `--resume` — долечить; `--retry-stage=<init|prepare-for-core|install-registry>` —
   повторить одну стадию.
 - `--doctor` — диагностика; `--info` — последние ansible-логи.
@@ -73,6 +83,21 @@ sudo /mnt/megapolos-bundle/installer --no-tui --yes   # headless
   (напр. `--network-pool=10.99.0.0/16 --node-subnet-prefix=24`). Нужен для
   многонодового стенда: без пула обе ноды получат одну подсеть.
   Вторая нода подключается уже из интерфейса Megapolos (Add Node), не установщиком.
+- `--network-reserved-subnets`, `--vpn-pool`, `--vpn-subnet-prefix`,
+  `--vpn-use-vti`, `--leave-swarm` — параметры сети/overlay/VPN для core
+  (`networkReservedSubnets`, `vpnPool`, `vpnSubnetPrefix`, `vpnUseVti`,
+  `leaveSwarm` в `config.json`). Межнодовый overlay/VPN и `br_netfilter`/iptables
+  применяет ядро при `updateNode`; установщик настраивает параметры и первую
+  (core) ноду.
+- `--le-email`, `--le-staging`, `--acme-webroot`, `--ca-dir` — ACME/CA ядра.
+- `--node-metrics`, `--node-metrics-interval`, `--node-metrics-batch` — сбор
+  метрик нод (`nodeMetrics` в `config.json`).
+- `--schema-update` — контролируемый `mikro-orm schema:update` перед миграциями
+  (по умолчанию схема применяется только реестром миграций `install/0NN-*.sql`).
+- Docker Engine ставится как Docker CE фиксированной версии `28.5.2`
+  (`containerd.io 2.4.2`, `docker-buildx-plugin`) из официального репозитория с
+  `apt-mark hold`; `docker-compose-v2` остаётся, конфликтующий
+  `docker-compose-plugin` удаляется.
 
   **Требования к пулу** (иначе прогон остановится на проверке H11):
 
@@ -97,12 +122,12 @@ CLI-флаги имеют приоритет.
 
 ## Сертификаты и API
 
-- В `--dev-mode` (и в `--standalone`) сертификаты подписывает единый Megapolos Root CA.
-  Сертификат ноды на `:5104` покрывает `localhost`, `*.megapolos.localhost` и
-  `127.0.0.1`; для реального домена нужен либо `api.megapolos.localhost`, либо
-  домен, добавленный в SAN ноды.
-- CA скачивается с ядра: `GET /api/ca/download`
-  (`https://<api-host>:5104/api/ca/download` или без TLS-предупреждения —
+- Сертификат издателя выбирается по домену и флагу `--internal-certificates`:
+  локальные/приватные домены и offline-кластер подписывает единый Megapolos Root
+  CA, публичные — Let's Encrypt (staging через `--le-staging`). Приватный ключ CA
+  остаётся на ядре; на ноды передаётся только готовый сертификат ноды.
+- CA скачивается с ядра: `GET /api/ca/download` (через API-домен
+  `https://api.<node>.<base>/api/ca/download` или локально
   `http://<ip>:5100/api/ca/download`). Установщик печатает ссылку и пишет её в
   `/etc/motd`.
 - Импорт CA в доверенные:
@@ -162,8 +187,10 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" \
    # или без вопросов:
    sudo /mnt/megapolos-bundle/installer --no-tui --yes --standalone --base-domain=<домен>
    ```
-3. GUI: `https://gui.<домен>/`, API `https://<домен>:5104`, токен в
-   `/root/megapolos-token.txt`.
+3. GUI: `https://<gui-домен из cluster_settings>/` (обычно
+   `https://gui.<node>.<домен>/`), API — `https://api.<node>.<домен>/`, токен в
+   `/root/megapolos-token.txt`. Nginx (`nginx`) и registry (`docker-registry`)
+   поднимаются ядром как системные приложения, а не установщиком вручную.
 
 Требования к целевой: **Ubuntu 22.04/24.04 amd64**, root, systemd.
 - с GUI: ≥ 4 ГБ RAM, ≥ 15 ГБ диска;
@@ -174,8 +201,9 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" \
   на клиентах). Без DNS домены не резолвятся.
 - **CA**: сертификаты self-signed от Megapolos Root CA — скачать (см. «Сертификаты
   и API») и импортировать в доверенные на клиентах.
-- **Образы приложений**: базовые (`node:18`, `busybox:1.35`, `nginx`, `registry:2`)
-  уже в бандле — сборка приложений в контуре работает.
+- **Образы приложений**: базовые (`node:18`, `busybox:1.35`, `nginx:latest`,
+  `registry:2`, `httpd:2`) уже в бандле — сборка приложений и системные
+  приложения в контуре работают.
 
 ## Структура
 

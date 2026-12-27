@@ -82,6 +82,54 @@ func TestRenderCoreUnit_Root(t *testing.T) {
 	if strings.Contains(u, "User=megapolos") {
 		t.Error("юнит не должен работать от megapolos (spawn uid:0 → EPERM)")
 	}
+	if strings.Contains(u, "Requires=postgresql.service") {
+		t.Error("юнит не должен иметь Requires=postgresql.service (рестарт PG убивает core)")
+	}
+	for _, want := range []string{"After=network-online.target postgresql.service docker.service", "Wants=network-online.target postgresql.service"} {
+		if !strings.Contains(u, want) {
+			t.Errorf("в юните нет %q:\n%s", want, u)
+		}
+	}
+}
+
+func TestRenderCoreConfigFullFields(t *testing.T) {
+	s := RenderCoreConfigFull(CoreConfig{
+		Secret: "S", DBUser: "u", DBPass: "p", DBName: "d",
+		NetworkMode: "native", NetworkPool: "10.99.0.0/16", NodeSubnetPrefix: 24,
+		NetworkReserved: []string{"172.17.0.0/16", "172.18.0.0/16"},
+		VPNPool:         "10.10.0.0/16", VPNSubnetPrefix: 32, VPNUseVti: true,
+		LeaveSwarm: true, LeEmail: "a@b.c", LeStaging: true,
+		AcmeWebroot: "/var/www/certbot", CADir: "/etc/megapolos/ca",
+		NodeMetrics: NodeMetricsConfig{Enabled: true, IntervalMs: 30000, BatchSize: 3},
+		CatalogURL:  "", RegistryPassword: "REG",
+	})
+	var m map[string]any
+	if err := json.Unmarshal([]byte(s), &m); err != nil {
+		t.Fatalf("невалидный JSON: %v\n%s", err, s)
+	}
+	checks := map[string]any{
+		"registryContainer": "docker-registry",
+		"vpnPool":           "10.10.0.0/16",
+		"vpnSubnetPrefix":   float64(32),
+		"vpnUseVti":         true,
+		"leaveSwarm":        true,
+		"leEmail":           "a@b.c",
+		"leStaging":         true,
+		"acmeWebroot":       "/var/www/certbot",
+		"caDir":             "/etc/megapolos/ca",
+	}
+	for k, want := range checks {
+		if m[k] != want {
+			t.Errorf("%s = %v, ждали %v", k, m[k], want)
+		}
+	}
+	if _, ok := m["networkReservedSubnets"]; !ok {
+		t.Errorf("нет networkReservedSubnets: %v", m)
+	}
+	nm, _ := m["nodeMetrics"].(map[string]any)
+	if nm["enabled"] != true || nm["intervalMs"] != float64(30000) || nm["batchSize"] != float64(3) {
+		t.Errorf("nodeMetrics: %v", m["nodeMetrics"])
+	}
 }
 
 func TestRenderNginxSite(t *testing.T) {

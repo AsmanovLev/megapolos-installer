@@ -123,6 +123,24 @@ func detectLANIP() string {
 	return ""
 }
 
+// sanitizeHostname — имя ноды по hostname (как steps.sanitizeNodeName).
+func sanitizeHostname(host string) string {
+	s := strings.ToLower(strings.TrimSpace(host))
+	var b strings.Builder
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	out := strings.Trim(b.String(), "-.")
+	if out == "" {
+		return "core"
+	}
+	return out
+}
+
 // existingConfig — secret, пароль БД и пароль registry из существующего
 // config.json (идемпотентность повторной установки).
 func existingConfig(coreDir string) (secret, dbPass, registryPass string) {
@@ -177,6 +195,21 @@ func saveInstallerCfg(opts *steps.Opts) {
 		NetworkMode          string
 		NetworkPool          string
 		NodeSubnetPrefix     int
+		NetworkReserved      []string
+		VPNPool              string
+		VPNSubnetPrefix      int
+		VPNUseVti            bool
+		LeaveSwarm           bool
+		LeEmail              string
+		LeStaging            bool
+		AcmeWebroot          string
+		CADir                string
+		NodeMetrics          bool
+		NodeMetricsInterval  int
+		NodeMetricsBatch     int
+		NodeName             string
+		NodeDomain           string
+		SchemaUpdate         bool
 		BaseDomain           string
 		RepoPackages         bool
 		ForceCompat          bool
@@ -201,7 +234,17 @@ func saveInstallerCfg(opts *steps.Opts) {
 		Standalone:  opts.Standalone,
 		NetworkMode: opts.NetworkMode, NetworkPool: opts.NetworkPool,
 		NodeSubnetPrefix: opts.NodeSubnetPrefix,
-		BaseDomain:       opts.BaseDomain, RepoPackages: opts.RepoPackages,
+		NetworkReserved:  opts.NetworkReserved,
+		VPNPool:          opts.VPNPool, VPNSubnetPrefix: opts.VPNSubnetPrefix,
+		VPNUseVti: opts.VPNUseVti, LeaveSwarm: opts.LeaveSwarm,
+		LeEmail: opts.LeEmail, LeStaging: opts.LeStaging,
+		AcmeWebroot: opts.AcmeWebroot, CADir: opts.CADir,
+		NodeMetrics:         opts.NodeMetrics.Enabled,
+		NodeMetricsInterval: opts.NodeMetrics.IntervalMs,
+		NodeMetricsBatch:    opts.NodeMetrics.BatchSize,
+		NodeName:            opts.NodeName, NodeDomain: opts.NodeDomain,
+		SchemaUpdate: opts.SchemaUpdate,
+		BaseDomain:   opts.BaseDomain, RepoPackages: opts.RepoPackages,
 		ForceCompat: opts.ForceCompat, InternalCertificates: opts.InternalCertificates,
 		DBName: opts.DBName, DBUser: opts.DBUser,
 		InstallDir: opts.InstallDir, NodeRootPass: opts.NodeRootPassword,
@@ -266,9 +309,24 @@ func loadInstallerCfg(explicit map[string]bool) map[string]string {
 		"DBName": "db-name", "DBUser": "db-user", "InstallDir": "dir",
 		"NodeRootPass": "node-root-password", "Swap": "swap", "HostIP": "host-ip",
 		"NetworkMode": "network-mode", "NetworkPool": "network-pool",
-		"NodeSubnetPrefix":  "node-subnet-prefix",
-		"CatalogURL":        "catalog-url",
-		"CatalogServiceKey": "catalog-service-key",
+		"NodeSubnetPrefix":    "node-subnet-prefix",
+		"NetworkReserved":     "network-reserved-subnets",
+		"VPNPool":             "vpn-pool",
+		"VPNSubnetPrefix":     "vpn-subnet-prefix",
+		"VPNUseVti":           "vpn-use-vti",
+		"LeaveSwarm":          "leave-swarm",
+		"LeEmail":             "le-email",
+		"LeStaging":           "le-staging",
+		"AcmeWebroot":         "acme-webroot",
+		"CADir":               "ca-dir",
+		"NodeMetrics":         "node-metrics",
+		"NodeMetricsInterval": "node-metrics-interval",
+		"NodeMetricsBatch":    "node-metrics-batch",
+		"NodeName":            "node-name",
+		"NodeDomain":          "node-domain",
+		"SchemaUpdate":        "schema-update",
+		"CatalogURL":          "catalog-url",
+		"CatalogServiceKey":   "catalog-service-key",
 	}
 	out := make(map[string]string)
 	for jsonKey, v := range cfg {
@@ -287,6 +345,20 @@ func loadInstallerCfg(explicit map[string]bool) map[string]string {
 		case bool:
 			if x {
 				out[fName] = "true"
+			} else {
+				// false-значения для bool-флагов (leave-swarm=false,
+				// node-metrics=false) тоже важны при --resume.
+				out[fName] = "false"
+			}
+		case []any:
+			var parts []string
+			for _, it := range x {
+				if s, ok := it.(string); ok && strings.TrimSpace(s) != "" {
+					parts = append(parts, s)
+				}
+			}
+			if len(parts) > 0 {
+				out[fName] = strings.Join(parts, ",")
 			}
 		}
 	}
@@ -338,15 +410,23 @@ func detectFromRunningCore() map[string]string {
 	if tok == "" {
 		return out
 	}
-	// base-domain: getAllDomain с флагом isBaseDomain
+	// base-domain: getAllDomain с флагом isBaseDomain; GUI/API-домены —
+	// единый источник cluster_settings (global → local).
 	data, err := rawGraphQL("http://127.0.0.1:5100", tok,
-		`{ getAllDomain { id name isBaseDomain } }`, nil)
+		`{ getAllDomain { id name isBaseDomain }
+		   getClusterSettings { localApiDomain { name } globalApiDomain { name } localGuiDomain { name } globalGuiDomain { name } } }`, nil)
 	if err == nil {
 		var parsed struct {
 			GetAllDomain []struct {
 				Name         string `json:"name"`
 				IsBaseDomain bool   `json:"isBaseDomain"`
 			} `json:"getAllDomain"`
+			GetClusterSettings *struct {
+				LocalAPI  *struct{ Name string } `json:"localApiDomain"`
+				GlobalAPI *struct{ Name string } `json:"globalApiDomain"`
+				LocalGUI  *struct{ Name string } `json:"localGuiDomain"`
+				GlobalGUI *struct{ Name string } `json:"globalGuiDomain"`
+			} `json:"getClusterSettings"`
 		}
 		if json.Unmarshal(data, &parsed) == nil {
 			for _, d := range parsed.GetAllDomain {
@@ -355,22 +435,27 @@ func detectFromRunningCore() map[string]string {
 					break
 				}
 			}
-			// GUI-домен: ищем "gui.<baseDomain>"
-			if base, ok := out["baseDomain"]; ok {
-				guiGuess := "gui." + base
-				for _, d := range parsed.GetAllDomain {
-					if d.Name == guiGuess {
-						out["guiDomain"] = guiGuess
-					}
+			if cs := parsed.GetClusterSettings; cs != nil {
+				if cs.GlobalGUI != nil && cs.GlobalGUI.Name != "" {
+					out["guiDomain"] = cs.GlobalGUI.Name
+				} else if cs.LocalGUI != nil && cs.LocalGUI.Name != "" {
+					out["guiDomain"] = cs.LocalGUI.Name
+				}
+				if cs.GlobalAPI != nil && cs.GlobalAPI.Name != "" {
+					out["apiURL"] = "https://" + cs.GlobalAPI.Name
+				} else if cs.LocalAPI != nil && cs.LocalAPI.Name != "" {
+					out["apiURL"] = "https://" + cs.LocalAPI.Name
 				}
 			}
 		}
 	}
-	// API URL: читаем /opt/megapolos/megapolos-core/.env (MEGAPOLOS_SERVER)
-	if envData, err := os.ReadFile("/opt/megapolos/megapolos-core/.env"); err == nil {
-		for _, line := range strings.Split(string(envData), "\n") {
-			if strings.HasPrefix(line, "MEGAPOLOS_SERVER=") {
-				out["apiURL"] = strings.Trim(strings.TrimPrefix(line, "MEGAPOLOS_SERVER="), "\"' ")
+	// API URL fallback: /opt/megapolos/megapolos-core/.env (MEGAPOLOS_SERVER)
+	if out["apiURL"] == "" {
+		if envData, err := os.ReadFile("/opt/megapolos/megapolos-core/.env"); err == nil {
+			for _, line := range strings.Split(string(envData), "\n") {
+				if strings.HasPrefix(line, "MEGAPOLOS_SERVER=") {
+					out["apiURL"] = strings.Trim(strings.TrimPrefix(line, "MEGAPOLOS_SERVER="), "\"' ")
+				}
 			}
 		}
 	}
@@ -442,10 +527,10 @@ func main() {
 		apiURL        = flag.String("api-url", envOr("MEGAPOLOS_API_URL", ""), "URL API для GUI (пусто = http://<lan-ip>:5100)")
 		catalogURL    = flag.String("catalog-url", envOr("MEGAPOLOS_CATALOG_URL", steps.DefaultCatalogURL), "адрес каталога приложений (megapolos-catalog), пишется в config.json ядра")
 		catalogKey    = flag.String("catalog-service-key", envOr("MEGAPOLOS_CATALOG_SERVICE_KEY", ""), "сервисный ключ каталога (SERVICE_KEY в .env каталога)")
-		guiOn         = flag.Bool("gui", envOr("MEGAPOLOS_GUI", "true") != "false", "ставить GUI на эту машину (nginx :8080)")
-		guiApp        = flag.Bool("gui-app", envOr("MEGAPOLOS_GUI_APP", "false") == "true", "GUI как приложение платформы (домен+серты), а не статический nginx")
-		guiDomain     = flag.String("gui-domain", envOr("MEGAPOLOS_GUI_DOMAIN", ""), "домен GUI-приложения (пусто = gui.<base-domain>)")
-		guiTLS        = flag.Bool("gui-tls", envOr("MEGAPOLOS_GUI_TLS", "true") != "false", "HTTPS для GUI (серт Megapolos Root CA, :4443)")
+		guiOn         = flag.Bool("gui", envOr("MEGAPOLOS_GUI", "true") != "false", "ставить GUI (app-приложение платформы или static legacy)")
+		guiApp        = flag.Bool("gui-app", envOr("MEGAPOLOS_GUI_APP", "true") == "true", "GUI как приложение платформы (основной режим); false = static nginx legacy")
+		guiDomain     = flag.String("gui-domain", envOr("MEGAPOLOS_GUI_DOMAIN", ""), "домен GUI-приложения (пусто = из cluster_settings)")
+		guiTLS        = flag.Bool("gui-tls", envOr("MEGAPOLOS_GUI_TLS", "true") != "false", "HTTPS для static GUI (legacy, сертификат ноды ядра на :4443)")
 		standalone    = flag.Bool("standalone", envOr("MEGAPOLOS_STANDALONE", "false") == "true", "независимый деплой: 1 нода, GUI-app, домены из base-domain, прод-режим")
 		wipe          = flag.Bool("wipe", envOr("MEGAPOLOS_WIPE", "false") == "true", "очистить предыдущую установку перед стартом")
 		resetDB       = flag.Bool("reset-db", envOr("MEGAPOLOS_RESET_DB", "false") == "true", "сбросить БД при wipe (dropdb + dropuser + пересоздать)")
@@ -480,6 +565,22 @@ func main() {
 		retryStage   = flag.String("retry-stage", "", "повторить только стадию: init|prepare-for-core|install-registry (без --resume)")
 		showInfo     = flag.Bool("info", false, "показать последние логи ansible (стадии платформы) и выйти")
 		doctor       = flag.Bool("doctor", false, "диагностика существующей установки (что есть/чего нет) и рекомендация: --resume | --retry-stage | --wipe")
+
+		nodeName     = flag.String("node-name", envOr("MEGAPOLOS_NODE_NAME", ""), "имя core-ноды (пусто = из hostname)")
+		nodeDomain   = flag.String("node-domain", envOr("MEGAPOLOS_NODE_DOMAIN", ""), "домен core-ноды под base-domain (пусто = <node>.<base>)")
+		netReserved  = flag.String("network-reserved-subnets", envOr("MEGAPOLOS_NETWORK_RESERVED_SUBNETS", "172.17.0.0/16"), "зарезервированные подсети через запятую (не выдаются нодам)")
+		vpnPool      = flag.String("vpn-pool", envOr("MEGAPOLOS_VPN_POOL", ""), "пул VPN-адресов нод (напр. 10.10.0.0/16; пусто = не использовать)")
+		vpnPrefix    = flag.Int("vpn-subnet-prefix", envInt("MEGAPOLOS_VPN_SUBNET_PREFIX", 32), "префикс VPN-адреса на ноду")
+		vpnUseVti    = flag.Bool("vpn-use-vti", envBool("MEGAPOLOS_VPN_USE_VTI", false), "поднимать VTI/if_id туннель для маршрутизации за NAT")
+		leaveSwarm   = flag.Bool("leave-swarm", envBool("MEGAPOLOS_LEAVE_SWARM", true), "native: выводить ноду из Docker Swarm при деплое (false = mixed)")
+		leEmail      = flag.String("le-email", envOr("MEGAPOLOS_LE_EMAIL", ""), "email для Let's Encrypt")
+		leStaging    = flag.Bool("le-staging", envBool("MEGAPOLOS_LE_STAGING", false), "использовать staging-эндпоинт Let's Encrypt")
+		acmeWebroot  = flag.String("acme-webroot", envOr("MEGAPOLOS_ACME_WEBROOT", "/var/www/certbot"), "ACME HTTP-01 webroot")
+		caDir        = flag.String("ca-dir", envOr("MEGAPOLOS_CA_DIR", ""), "каталог корневого CA (пусто = <install>/data/ca)")
+		nodeMetrics  = flag.Bool("node-metrics", envBool("MEGAPOLOS_NODE_METRICS", true), "сбор метрик нод в node_metric")
+		nmInterval   = flag.Int("node-metrics-interval", envInt("MEGAPOLOS_NODE_METRICS_INTERVAL", 60000), "интервал сбора метрик, мс")
+		nmBatch      = flag.Int("node-metrics-batch", envInt("MEGAPOLOS_NODE_METRICS_BATCH", 5), "размер батча метрик")
+		schemaUpdate = flag.Bool("schema-update", envBool("MEGAPOLOS_SCHEMA_UPDATE", false), "разрешить mikro-orm schema:update перед миграциями (по умолчанию схема только из миграций)")
 	)
 	flag.Parse()
 
@@ -525,6 +626,28 @@ func main() {
 				*subnetPrefix = n
 			}
 		})
+		applyCfgToFlag("network-reserved-subnets", cfg["network-reserved-subnets"], func(v string) { *netReserved = v })
+		applyCfgToFlag("vpn-pool", cfg["vpn-pool"], func(v string) { *vpnPool = v })
+		applyCfgToFlag("vpn-subnet-prefix", cfg["vpn-subnet-prefix"], func(v string) {
+			if n, err := strconv.Atoi(v); err == nil {
+				*vpnPrefix = n
+			}
+		})
+		applyCfgToFlag("le-email", cfg["le-email"], func(v string) { *leEmail = v })
+		applyCfgToFlag("acme-webroot", cfg["acme-webroot"], func(v string) { *acmeWebroot = v })
+		applyCfgToFlag("ca-dir", cfg["ca-dir"], func(v string) { *caDir = v })
+		applyCfgToFlag("node-name", cfg["node-name"], func(v string) { *nodeName = v })
+		applyCfgToFlag("node-domain", cfg["node-domain"], func(v string) { *nodeDomain = v })
+		applyCfgToFlag("node-metrics-interval", cfg["node-metrics-interval"], func(v string) {
+			if n, err := strconv.Atoi(v); err == nil {
+				*nmInterval = n
+			}
+		})
+		applyCfgToFlag("node-metrics-batch", cfg["node-metrics-batch"], func(v string) {
+			if n, err := strconv.Atoi(v); err == nil {
+				*nmBatch = n
+			}
+		})
 		// bool-флаги (ключи — flag-имена, lower-case)
 		if v, ok := cfg["gui"]; ok {
 			*guiOn = v != "false"
@@ -546,6 +669,21 @@ func main() {
 		}
 		if v, ok := cfg["internal-certificates"]; ok {
 			*internalCerts = v != "false"
+		}
+		if v, ok := cfg["vpn-use-vti"]; ok {
+			*vpnUseVti = v != "false"
+		}
+		if v, ok := cfg["leave-swarm"]; ok {
+			*leaveSwarm = v != "false"
+		}
+		if v, ok := cfg["le-staging"]; ok {
+			*leStaging = v != "false"
+		}
+		if v, ok := cfg["node-metrics"]; ok {
+			*nodeMetrics = v != "false"
+		}
+		if v, ok := cfg["schema-update"]; ok {
+			*schemaUpdate = v != "false"
 		}
 		fmt.Fprintf(os.Stderr, "[INFO] применён сохранённый конфиг: %s\n", installerCfgPath)
 	}
@@ -665,7 +803,9 @@ func main() {
 			*guiDomain, *dbName, *dbUser, *dir, *bundle, *selfNode, "***", *baseDomain, *swapMode, *hostIP,
 			*networkMode, *networkPool, strconv.Itoa(*subnetPrefix),
 			*guiOn, *guiApp, *guiTLS, *standalone, *wipe, *resetDB, *repoPackages, *forceCompat,
-			*internalCerts, *debug, *yes, *noTUI))
+			*internalCerts, *debug, *yes, *noTUI, *nodeName, *nodeDomain, *netReserved,
+			*vpnPool, strconv.Itoa(*vpnPrefix), *vpnUseVti, *leaveSwarm, *leEmail, *leStaging,
+			*acmeWebroot, *caDir, *nodeMetrics, strconv.Itoa(*nmInterval), strconv.Itoa(*nmBatch), *schemaUpdate))
 		return
 	}
 	if *doctor {
@@ -815,9 +955,19 @@ func main() {
 	writeSecretFile("/root/megapolos-node-root-password.txt", *nodePass, selfNodeEnabled)
 	writeSecretFile("/root/megapolos-registry-password.txt", registryPass, true)
 
-	guiDomainVal := *guiDomain
-	if guiDomainVal == "" && *guiApp {
-		guiDomainVal = "gui." + *baseDomain
+	var guiDomainVal = *guiDomain
+	nodeNameVal := strings.TrimSpace(*nodeName)
+	if nodeNameVal == "" {
+		nodeNameVal = sanitizeHostname(hostname)
+	}
+	var reservedList []string
+	for _, part := range strings.Split(*netReserved, ",") {
+		if s := strings.TrimSpace(part); s != "" {
+			reservedList = append(reservedList, s)
+		}
+	}
+	if len(reservedList) == 0 {
+		reservedList = []string{"172.17.0.0/16"}
 	}
 
 	opts := &steps.Opts{
@@ -860,6 +1010,19 @@ func main() {
 		NetworkMode:          *networkMode,
 		NetworkPool:          *networkPool,
 		NodeSubnetPrefix:     *subnetPrefix,
+		NetworkReserved:      reservedList,
+		VPNPool:              strings.TrimSpace(*vpnPool),
+		VPNSubnetPrefix:      *vpnPrefix,
+		VPNUseVti:            *vpnUseVti,
+		LeaveSwarm:           *leaveSwarm,
+		LeEmail:              strings.TrimSpace(*leEmail),
+		LeStaging:            *leStaging,
+		AcmeWebroot:          strings.TrimSpace(*acmeWebroot),
+		CADir:                strings.TrimSpace(*caDir),
+		NodeMetrics:          steps.NodeMetricsConfig{Enabled: *nodeMetrics, IntervalMs: *nmInterval, BatchSize: *nmBatch},
+		NodeName:             nodeNameVal,
+		NodeDomain:           strings.ToLower(strings.TrimSpace(*nodeDomain)),
+		SchemaUpdate:         *schemaUpdate,
 		SrcKind:              src.Kind,
 		SrcHuman:             src.Human,
 		Hostname:             hostname,
@@ -893,9 +1056,8 @@ func main() {
 			opts.GUIApp = true
 		}
 		opts.AddSelfNode = true
-		if opts.BaseDomain != "" {
-			opts.GUIDomain = "gui." + opts.BaseDomain
-		}
+		// Домен GUI берётся из cluster_settings (единый источник), а не
+		// собирается вручную как gui.<base>.
 	}
 
 	// TUI только при живом терминале
@@ -999,7 +1161,7 @@ func main() {
 	fmt.Println("  Логи:   journalctl -u megapolos-core -f")
 }
 
-func buildCommandLine(coreRef, guiRef, source, sourceCustom, apiURL, catalogURL, catalogKey, guiDomain, dbName, dbUser, dir, bundle, selfNode, nodePass, baseDomain, swapMode, hostIP, networkMode, networkPool, subnetPrefix string, guiOn, guiApp, guiTLS, standalone, wipe, resetDB, repoPackages, forceCompat, internalCerts, debug, yes, noTUI bool) string {
+func buildCommandLine(coreRef, guiRef, source, sourceCustom, apiURL, catalogURL, catalogKey, guiDomain, dbName, dbUser, dir, bundle, selfNode, nodePass, baseDomain, swapMode, hostIP, networkMode, networkPool, subnetPrefix string, guiOn, guiApp, guiTLS, standalone, wipe, resetDB, repoPackages, forceCompat, internalCerts, debug, yes, noTUI bool, nodeName, nodeDomain, netReserved, vpnPool, vpnPrefix string, vpnUseVti, leaveSwarm bool, leEmail string, leStaging bool, acmeWebroot, caDir string, nodeMetrics bool, nmInterval, nmBatch string, schemaUpdate bool) string {
 	var args []string
 	add := func(name, val string) {
 		if val == "" || val == "false" {
@@ -1086,6 +1248,45 @@ func buildCommandLine(coreRef, guiRef, source, sourceCustom, apiURL, catalogURL,
 	if subnetPrefix != "" && subnetPrefix != "24" {
 		add("node-subnet-prefix", subnetPrefix)
 	}
+	if nodeName != "" {
+		add("node-name", nodeName)
+	}
+	if nodeDomain != "" {
+		add("node-domain", nodeDomain)
+	}
+	if netReserved != "" && netReserved != "172.17.0.0/16" {
+		add("network-reserved-subnets", netReserved)
+	}
+	if vpnPool != "" {
+		add("vpn-pool", vpnPool)
+	}
+	if vpnPrefix != "" && vpnPrefix != "32" {
+		add("vpn-subnet-prefix", vpnPrefix)
+	}
+	addb("vpn-use-vti", vpnUseVti)
+	if !leaveSwarm {
+		args = append(args, "--leave-swarm=false")
+	}
+	if leEmail != "" {
+		add("le-email", leEmail)
+	}
+	addb("le-staging", leStaging)
+	if acmeWebroot != "" && acmeWebroot != "/var/www/certbot" {
+		add("acme-webroot", acmeWebroot)
+	}
+	if caDir != "" {
+		add("ca-dir", caDir)
+	}
+	if !nodeMetrics {
+		args = append(args, "--node-metrics=false")
+	}
+	if nmInterval != "" && nmInterval != "60000" {
+		add("node-metrics-interval", nmInterval)
+	}
+	if nmBatch != "" && nmBatch != "5" {
+		add("node-metrics-batch", nmBatch)
+	}
+	addb("schema-update", schemaUpdate)
 	addb("yes", yes)
 	addb("no-tui", noTUI)
 	return "megapolos-installer " + strings.Join(args, " ")

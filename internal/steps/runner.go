@@ -101,13 +101,28 @@ type Opts struct {
 	// подсети на ноду. При native+непустом пуле записываются в config.json ядра.
 	NetworkPool      string
 	NodeSubnetPrefix int
-	SourceCustom     string // URL/путь при выборе «свой» в TUI
-	Hostname         string
-	Token            string // заполняется шагом token
-	NodeMajor        int
-	Resume           bool   // пропустить уже завершённые стадии (по маркерам и артефактам)
-	RetryStage       string // init | prepare-for-core | install-registry (повторить только эту стадию)
-	PgMajor          int
+	NetworkReserved  []string
+	VPNPool          string
+	VPNSubnetPrefix  int
+	VPNUseVti        bool
+	LeaveSwarm       bool
+	LeEmail          string
+	LeStaging        bool
+	AcmeWebroot      string
+	CADir            string
+	NodeMetrics      NodeMetricsConfig
+	// NodeName/NodeDomain — имя ноды (по умолчанию из hostname) и её домен.
+	NodeName   string
+	NodeDomain string
+	// SchemaUpdate — разрешить контролируемый mikro-orm schema:update.
+	SchemaUpdate bool
+	SourceCustom string // URL/путь при выборе «свой» в TUI
+	Hostname     string
+	Token        string // заполняется шагом token
+	NodeMajor    int
+	Resume       bool   // пропустить уже завершённые стадии (по маркерам и артефактам)
+	RetryStage   string // init | prepare-for-core | install-registry (повторить только эту стадию)
+	PgMajor      int
 }
 
 func (o *Opts) ReproductionCommand() string {
@@ -196,6 +211,36 @@ func (o *Opts) ReproductionCommand() string {
 	if o.NodeSubnetPrefix != 0 && o.NodeSubnetPrefix != 24 {
 		add("node-subnet-prefix", strconv.Itoa(o.NodeSubnetPrefix))
 	}
+	if o.NetworkReserved != nil {
+		add("network-reserved-subnets", strings.Join(o.NetworkReserved, ","))
+	}
+	if o.VPNPool != "" {
+		add("vpn-pool", o.VPNPool)
+	}
+	if o.VPNSubnetPrefix != 0 && o.VPNSubnetPrefix != 32 {
+		add("vpn-subnet-prefix", strconv.Itoa(o.VPNSubnetPrefix))
+	}
+	addb("vpn-use-vti", o.VPNUseVti)
+	if !o.LeaveSwarm {
+		args = append(args, "--leave-swarm=false")
+	}
+	if o.LeEmail != "" {
+		add("le-email", o.LeEmail)
+	}
+	addb("le-staging", o.LeStaging)
+	if o.AcmeWebroot != "" && o.AcmeWebroot != "/var/www/certbot" {
+		add("acme-webroot", o.AcmeWebroot)
+	}
+	if o.CADir != "" {
+		add("ca-dir", o.CADir)
+	}
+	if o.NodeName != "" {
+		add("node-name", o.NodeName)
+	}
+	if o.NodeDomain != "" {
+		add("node-domain", o.NodeDomain)
+	}
+	addb("schema-update", o.SchemaUpdate)
 	return "megapolos-installer " + strings.Join(args, " ")
 }
 

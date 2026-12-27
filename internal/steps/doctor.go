@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -86,19 +87,31 @@ func newDoctorCtx() *Ctx {
 	// DBName нужен секции миграций схемы: doctor не получает Opts из main,
 	// поэтому берём имя БД из installer.cfg (или переменной окружения/дефолт).
 	dbName := os.Getenv("MEGAPOLOS_DB_NAME")
+	installDir := os.Getenv("MEGAPOLOS_DIR")
 	if dbName == "" {
 		dbName = "megapolos"
 	}
+	if installDir == "" {
+		installDir = "/opt/megapolos"
+	}
 	if b, err := os.ReadFile("/var/lib/megapolos/installer.cfg"); err == nil {
-		var cfg struct{ DBName string }
-		if json.Unmarshal(b, &cfg) == nil && cfg.DBName != "" {
-			dbName = cfg.DBName
+		var cfg struct {
+			DBName     string
+			InstallDir string
+		}
+		if json.Unmarshal(b, &cfg) == nil {
+			if cfg.DBName != "" {
+				dbName = cfg.DBName
+			}
+			if cfg.InstallDir != "" {
+				installDir = cfg.InstallDir
+			}
 		}
 	}
 	return &Ctx{
 		Context: context.Background(),
 		Ex:      sys.Real{},
-		O:       &Opts{DBName: dbName},
+		O:       &Opts{DBName: dbName, InstallDir: installDir},
 	}
 }
 
@@ -107,6 +120,7 @@ type DoctorReport struct {
 	AllStagesDone  bool
 	FirstBroken    string // ключ первой сломанной стадии (маркер есть, артефакта нет)
 	APIHealthy     bool   // API отвечает и токен валиден (иначе --resume обязан перевыпустить токен)
+	SystemProblems int    // расхождения системных приложений/БД/доменов/меток
 	Recommendation string
 }
 
@@ -125,9 +139,9 @@ func Doctor(w io.Writer) (DoctorReport, int) {
 	check(w, "systemd: megapolos-core", serviceRunning("megapolos-core"))
 	check(w, "docker daemon", serviceRunning("docker"))
 	check(w, "postgresql", serviceRunning("postgresql"))
-	check(w, "docker: nginx", dockerContainerRunning("nginx"))
-	check(w, "docker: registry", dockerContainerRunning("docker-registry"))
-	check(w, "gui (port 3000)", portOpen("127.0.0.1:3000"))
+	check(w, "docker: nginx (ingress, метки megapolos)", dockerContainerRunning("nginx") && systemContainerArtifact(c, "nginx", "ingress"))
+	check(w, "docker: docker-registry (registry, метки megapolos)", dockerContainerRunning("docker-registry") && systemContainerArtifact(c, "docker-registry", "registry"))
+	check(w, "docker CE 28.5.2 (hold)", versionMatchesSeries(dpkgVersion(c, "docker-ce"), dockerCESeries))
 	fmt.Fprintln(w)
 
 	// 2. Артефакты стадий
@@ -169,15 +183,14 @@ func Doctor(w io.Writer) (DoctorReport, int) {
 	renderCatalogHealth(w, catHealth)
 	checkPath(w, "/data/nginx/conf/init.conf", "/data/nginx/conf/init.conf")
 	checkPath(w, "/data/nginx/conf/core.conf", "/data/nginx/conf/core.conf")
-	checkPath(w, "/data/registry/docker-compose.yml", "/data/registry/docker-compose.yml")
 	checkPath(w, "/root/megapolos-token.txt", "/root/megapolos-token.txt")
 	fmt.Fprintln(w)
 
-	// 4. Порты
+	// 4. Порты (регистри/ингресс работают в host-network; GUI — через домен)
 	fmt.Fprintln(w, "[4] Порты")
 	checkPort(w, "API core (5100)", "127.0.0.1:5100")
-	checkPort(w, "nginx prod (5104)", "127.0.0.1:5104")
-	checkPort(w, "nginx TLS (4443)", "127.0.0.1:4443")
+	checkPort(w, "registry (127.0.0.1:5000)", "127.0.0.1:5000")
+	checkPort(w, "nginx ingress (80)", "127.0.0.1:80")
 	fmt.Fprintln(w)
 
 	// 5. Схема БД: применённые миграции
@@ -197,6 +210,9 @@ func Doctor(w io.Writer) (DoctorReport, int) {
 	} else {
 		fmt.Fprintln(w, "  ✓ все ожидаемые объекты схемы на месте")
 	}
+	if err := verifyMigrationRegistry(c, filepath.Join(c.O.InstallDir, "megapolos-core")); err != nil {
+		fmt.Fprintf(w, "  ✗ %v\n", err)
+	}
 	fmt.Fprintln(w)
 
 	// 6. API / нода
@@ -206,14 +222,27 @@ func Doctor(w io.Writer) (DoctorReport, int) {
 	fmt.Fprintf(w, "  %s\n", apiState)
 	fmt.Fprintln(w)
 
-	// 7. Рекомендация
+	// 7. Системные приложения, registry, домены, БД и сеть
+	fmt.Fprintln(w, "[7] Системные приложения, домены, БД и сеть")
+	sysProblems := doctorSystemState(c, w)
+	dbProblems := doctorDBState(c, w)
+	report.SystemProblems = sysProblems + dbProblems
+	fmt.Fprintf(w, "  проблем в секции: %d\n", report.SystemProblems)
+	fmt.Fprintln(w)
+
+	// 8. Базовые утилиты и образы
+	fmt.Fprintln(w, "[8] Утилиты и Docker-образы")
+	doctorToolsState(c, w)
+	fmt.Fprintln(w)
+
+	// 9. Рекомендация
 
 	rec := doctorRecommend(c, report.APIHealthy, catHealth)
 	report.Recommendation = rec
 	fmt.Fprintln(w, rec)
 	fmt.Fprintln(w)
 
-	problems := countProblems(c, report.APIHealthy, catHealth)
+	problems := countProblems(c, report.APIHealthy, catHealth) + report.SystemProblems
 	if problems > 0 {
 		fmt.Fprintf(w, "Найдено проблем: %d\n", problems)
 		return report, 1
@@ -237,6 +266,303 @@ func doctorAPIState(c *Ctx) string {
 		return fmt.Sprintf("✗ API не отвечает: %v", err)
 	}
 	return fmt.Sprintf("✓ API отвечает: %s", strings.TrimSpace(string(data)))
+}
+
+// doctorSystemState — проверки systemApps/webServers/registry/доменов/overlay
+// через GraphQL. Возвращает число найденных проблем.
+func doctorSystemState(c *Ctx, w io.Writer) int {
+	token, _ := readTokenFromFile("/root/megapolos-token.txt")
+	if token == "" {
+		fmt.Fprintln(w, "  — проверка пропущена: нет токена API")
+		return 0
+	}
+	c.O.Token = token
+	problems := 0
+	bad := func(format string, args ...any) {
+		problems++
+		fmt.Fprintf(w, "  ✗ "+format+"\n", args...)
+	}
+	ok := func(format string, args ...any) {
+		fmt.Fprintf(w, "  ✓ "+format+"\n", args...)
+	}
+
+	data, err := apiQuery(c, token, `{
+		systemApps { systemUniqueKey health lastError containers { dockerName } }
+		webServers { id name healthStatus lastError node { id name } container { id dockerName } }
+		getAllDockerRegistry { id name isDefault user password container { id dockerName } }
+		getAllNode { id name host localAddress isCore overlayAddress overlayStatus }
+		getClusterSettings { localApiDomain { name } globalApiDomain { name } localGuiDomain { name } globalGuiDomain { name } }
+	}`, nil)
+	if err != nil {
+		fmt.Fprintf(w, "  — GraphQL systemApps/webServers недоступны: %v\n", err)
+		return problems
+	}
+	var parsed struct {
+		SystemApps []struct {
+			SystemUniqueKey string `json:"systemUniqueKey"`
+			Health          string `json:"health"`
+			LastError       string `json:"lastError"`
+			Containers      []struct {
+				DockerName string `json:"dockerName"`
+			} `json:"containers"`
+		} `json:"systemApps"`
+		WebServers []struct {
+			Name         string `json:"name"`
+			HealthStatus string `json:"healthStatus"`
+			LastError    string `json:"lastError"`
+			Node         *struct {
+				ID   string `json:"id"`
+				Name string `json:"name"`
+			} `json:"node"`
+			Container *struct {
+				ID         string `json:"id"`
+				DockerName string `json:"dockerName"`
+			} `json:"container"`
+		} `json:"webServers"`
+		Registries []struct {
+			Name      string `json:"name"`
+			IsDefault bool   `json:"isDefault"`
+			User      string `json:"user"`
+			Password  string `json:"password"`
+			Container *struct {
+				ID         string `json:"id"`
+				DockerName string `json:"dockerName"`
+			} `json:"container"`
+		} `json:"getAllDockerRegistry"`
+		Nodes []struct {
+			ID             string `json:"id"`
+			Name           string `json:"name"`
+			LocalAddress   string `json:"localAddress"`
+			IsCore         bool   `json:"isCore"`
+			OverlayAddress string `json:"overlayAddress"`
+			OverlayStatus  string `json:"overlayStatus"`
+		} `json:"getAllNode"`
+		Settings *struct {
+			LocalAPI  *struct{ Name string } `json:"localApiDomain"`
+			GlobalAPI *struct{ Name string } `json:"globalApiDomain"`
+			LocalGUI  *struct{ Name string } `json:"localGuiDomain"`
+			GlobalGUI *struct{ Name string } `json:"globalGuiDomain"`
+		} `json:"getClusterSettings"`
+	}
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		fmt.Fprintf(w, "  — разбор GraphQL: %v\n", err)
+		return problems
+	}
+	appHealth := map[string]string{}
+	appErr := map[string]string{}
+	for _, a := range parsed.SystemApps {
+		appHealth[a.SystemUniqueKey] = a.Health
+		appErr[a.SystemUniqueKey] = a.LastError
+	}
+	for _, key := range []string{"registry", "ingress"} {
+		h, exists := appHealth[key]
+		switch {
+		case !exists:
+			bad("systemApp %s отсутствует (миграция 046/ядро?)", key)
+		case h == "healthy":
+			ok("systemApp %s: healthy", key)
+		default:
+			bad("systemApp %s: health=%s %s", key, h, appErr[key])
+		}
+	}
+	if !systemContainerArtifact(c, "nginx", "ingress") {
+		bad("контейнер nginx без меток megapolos.system=true/ingress/megapolos_id")
+	}
+	if !systemContainerArtifact(c, "docker-registry", "registry") {
+		bad("контейнер docker-registry без меток megapolos.system=true/registry/megapolos_id")
+	}
+
+	// webServers: ingресс ноды и привязка к node_id
+	if len(parsed.WebServers) == 0 {
+		bad("webServers пуст — ingress не связан с нодой")
+	} else {
+		for _, ws := range parsed.WebServers {
+			switch {
+			case ws.Node == nil || ws.Node.ID == "":
+				bad("webServer %s не привязан к node_id", ws.Name)
+			case ws.Container == nil:
+				bad("webServer %s не привязан к container", ws.Name)
+			case ws.HealthStatus == "healthy" || ws.HealthStatus == "":
+				ok("webServer %s (node=%s, container=%s, health=%s)", ws.Name, ws.Node.Name, ws.Container.DockerName, ws.HealthStatus)
+			default:
+				bad("webServer %s: health=%s %s", ws.Name, ws.HealthStatus, ws.LastError)
+			}
+		}
+	}
+
+	// DockerRegistry: container = системный docker-registry, user/password = config.json
+	type regT = struct {
+		Name      string `json:"name"`
+		IsDefault bool   `json:"isDefault"`
+		User      string `json:"user"`
+		Password  string `json:"password"`
+		Container *struct {
+			ID         string `json:"id"`
+			DockerName string `json:"dockerName"`
+		} `json:"container"`
+	}
+	var defReg *regT
+	for i := range parsed.Registries {
+		if parsed.Registries[i].IsDefault {
+			r := regT(parsed.Registries[i])
+			defReg = &r
+			break
+		}
+	}
+	if defReg == nil {
+		bad("default DockerRegistry не найден")
+	} else {
+		if defReg.Container == nil || defReg.Container.ID == "" {
+			bad("DockerRegistry %s: container не привязан", defReg.Name)
+		} else if defReg.Container.DockerName != "" && defReg.Container.DockerName != "docker-registry" {
+			bad("DockerRegistry container=%s (ожидался docker-registry)", defReg.Container.DockerName)
+		} else {
+			ok("DockerRegistry %s → container docker-registry", defReg.Name)
+		}
+		cfgPath := filepath.Join(c.O.InstallDir, "megapolos-core", "config", "config.json")
+		if b, err := os.ReadFile(cfgPath); err == nil {
+			var cfg struct {
+				RegistryUser     string `json:"registryUser"`
+				RegistryPassword string `json:"registryPassword"`
+			}
+			if json.Unmarshal(b, &cfg) == nil {
+				if cfg.RegistryUser != "" && defReg.User != cfg.RegistryUser {
+					bad("DockerRegistry.user=%q ≠ config.json registryUser=%q", defReg.User, cfg.RegistryUser)
+				}
+				if cfg.RegistryPassword != "" && defReg.Password != cfg.RegistryPassword {
+					bad("DockerRegistry.password ≠ config.json registryPassword")
+				}
+				if (cfg.RegistryUser == "" || defReg.User == cfg.RegistryUser) &&
+					(cfg.RegistryPassword == "" || defReg.Password == cfg.RegistryPassword) {
+					ok("DockerRegistry user/password совпадают с config.json")
+				}
+			}
+		}
+	}
+
+	// Домены кластера
+	if parsed.Settings != nil {
+		hasAPI := (parsed.Settings.GlobalAPI != nil && parsed.Settings.GlobalAPI.Name != "") ||
+			(parsed.Settings.LocalAPI != nil && parsed.Settings.LocalAPI.Name != "")
+		hasGUI := (parsed.Settings.GlobalGUI != nil && parsed.Settings.GlobalGUI.Name != "") ||
+			(parsed.Settings.LocalGUI != nil && parsed.Settings.LocalGUI.Name != "")
+		if hasAPI {
+			ok("API-домен в cluster_settings задан")
+		} else {
+			bad("cluster_settings: нет api-домена (ensureClusterDomains)")
+		}
+		if hasGUI {
+			ok("GUI-домен в cluster_settings задан")
+		} else {
+			bad("cluster_settings: нет gui-домена (ensureClusterDomains)")
+		}
+	} else {
+		bad("cluster_settings не созданы")
+	}
+
+	// Ноды: localAddress и overlay
+	hasCore := false
+	for _, n := range parsed.Nodes {
+		if n.IsCore {
+			hasCore = true
+			if n.LocalAddress == "" {
+				bad("core-нода %s: localAddress пуст", n.Name)
+			} else {
+				ok("core-нода %s: localAddress=%s", n.Name, n.LocalAddress)
+			}
+			if n.OverlayAddress == "" {
+				bad("core-нода %s: overlayAddress пуст (native overlay не инициализирован)", n.Name)
+			} else {
+				ok("core-нода %s: overlayAddress=%s status=%s", n.Name, n.OverlayAddress, n.OverlayStatus)
+			}
+		}
+	}
+	if !hasCore {
+		bad("core-нода (isCore) не найдена")
+	}
+	return problems
+}
+
+// doctorDBState — dbms.host = localAddress ноды и pg_hba для адресов нод.
+func doctorDBState(c *Ctx, w io.Writer) int {
+	if _, err := psqlQ(c, "SELECT 1"); err != nil {
+		fmt.Fprintln(w, "  — проверка БД пропущена: postgresql не отвечает")
+		return 0
+	}
+	problems := 0
+	ok := func(format string, args ...any) { fmt.Fprintf(w, "  ✓ "+format+"\n", args...) }
+	bad := func(format string, args ...any) {
+		problems++
+		fmt.Fprintf(w, "  ✗ "+format+"\n", args...)
+	}
+
+	dbmsOut, err := psqlQ(c, "SELECT name || '|' || COALESCE(host, '') FROM dbms ORDER BY name")
+	if err != nil {
+		bad("не удалось прочитать dbms: %v", err)
+	} else {
+		rows := 0
+		for _, line := range strings.Split(dbmsOut, "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" {
+				continue
+			}
+			rows++
+			parts := strings.SplitN(line, "|", 2)
+			name, host := parts[0], ""
+			if len(parts) == 2 {
+				host = parts[1]
+			}
+			if host == "" || host == "localhost" || host == "127.0.0.1" {
+				bad("dbms %s: host=%q (должен быть localAddress ноды)", name, host)
+			} else {
+				ok("dbms %s: host=%s", name, host)
+			}
+		}
+		if rows == 0 {
+			bad("таблица dbms пуста (DBMS не создан установщиком)")
+		}
+	}
+
+	if psqlTrue(c, "SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name='node' LIMIT 1") {
+		nodesOut, err := psqlQ(c, "SELECT name || '|' || COALESCE(local_address, '') FROM node WHERE local_address IS NOT NULL AND local_address <> ''")
+		if err == nil && psqlTrue(c, "SELECT 1 FROM pg_views WHERE viewname='pg_hba_file_rules' LIMIT 1") {
+			hbaOut, _ := psqlQ(c, "SELECT COALESCE(address, '') FROM pg_hba_file_rules")
+			for _, line := range strings.Split(nodesOut, "\n") {
+				line = strings.TrimSpace(line)
+				if line == "" {
+					continue
+				}
+				parts := strings.SplitN(line, "|", 2)
+				if len(parts) != 2 || parts[1] == "" {
+					continue
+				}
+				if strings.Contains(hbaOut, parts[1]) {
+					ok("pg_hba содержит адрес ноды %s (%s)", parts[0], parts[1])
+				} else {
+					bad("pg_hba не содержит адрес ноды %s (%s) — выполните updateNode", parts[0], parts[1])
+				}
+			}
+		}
+	}
+	return problems
+}
+
+// doctorToolsState — версии утилит и наличие обязательных Docker-образов.
+func doctorToolsState(c *Ctx, w io.Writer) {
+	for _, cmd := range []string{"docker --version", "node -v", "npm -v", "psql --version", "certbot --version", "ansible --version | head -1"} {
+		if s, err := out(c, cmd+" 2>/dev/null"); err == nil {
+			fmt.Fprintf(w, "  ✓ %s: %s\n", cmd, strings.TrimSpace(strings.SplitN(s, "\n", 2)[0]))
+		} else {
+			fmt.Fprintf(w, "  — %s: недоступно\n", cmd)
+		}
+	}
+	for _, img := range dockerImages {
+		if outOK(c, "docker image inspect "+img+" >/dev/null 2>&1") {
+			fmt.Fprintf(w, "  ✓ docker image %s\n", img)
+		} else {
+			fmt.Fprintf(w, "  ✗ docker image %s отсутствует\n", img)
+		}
+	}
 }
 
 // doctorRecommend — текстовая рекомендация.
@@ -344,12 +670,6 @@ func countProblems(c *Ctx, apiHealthy bool, catHealth CatalogHealth) int {
 		n++
 	}
 	if !portOpen("127.0.0.1:5100") {
-		n++
-	}
-	if !portOpen("127.0.0.1:5104") {
-		n++
-	}
-	if !portOpen("127.0.0.1:3000") {
 		n++
 	}
 	return n

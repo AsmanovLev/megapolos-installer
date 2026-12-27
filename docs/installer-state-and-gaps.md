@@ -848,3 +848,36 @@ Bash-скрипт из `old_fixes` — установщик внешних за�
 - **Ручное создание/запуск `nginx` и registry** — теперь это системные
   приложения ядра (`SystemAppService`), установщик только подготавливает
   `DockerRegistry`-профиль и запускает стадии/проверяет health.
+
+---
+
+## 7. Статус реализации (выполнено)
+
+- systemd-юнит: убран `Requires=postgresql.service`, добавлены `After=...`
+  и `Wants=postgresql.service`.
+- Реестр миграций расширен `045–048` с сентинелами и проверками объектов;
+  неизвестные миграции core останавливают установку; добавлены тест
+  синхронизации реестра и `.gitlab-ci.yml`.
+- Bootstrap: `Dbms` создаётся/обновляется до `initNode` с `host=localAddress`;
+  финальный `updateNode(init:false)` выполняется всегда.
+- Docker CE ставится из официального репозитория с фиксацией версии
+  (`28.5.2` / containerd `2.4.2`), проверкой версии и `apt-mark hold`.
+- Добавлены `--node-name`/`--node-domain`, имя ноды по умолчанию из hostname,
+  обновление `localAddress`; домены — через `ensureClusterDomains`/`setNodeDomain`.
+- Стадии, `--doctor` и `--wipe` переведены на системные приложения и метки
+  `megapolos.system`/`megapolos_id`; ожидание `docker-compose.yml` убрано.
+- `installApp` для DBMS/GUI больше не передаёт `system: true`; пароль registry
+  читается из БД до рендера `config.json`; добавлен `registryContainer`;
+  после bootstrap проверяются health системных приложений и согласованность
+  `DockerRegistry` с `config.json`.
+- `httpd:2` добавлен в `dockerImages` и `vm/make-bundle.sh`.
+- GUI-приложение: убраны `outerPort: 3000` и fallback `:5104`; API/GUI-домены
+  берутся из `cluster_settings`; static GUI помечен legacy, локальная подпись
+  сертификата ключом CA убрана (используется сертификат ноды от ядра).
+- `RenderCoreConfig` расширен полями сети/VPN/ACME/CA/nodeMetrics/leaveSwarm;
+  добавлены соответствующие флаги и сохранение в `installer.cfg`.
+- DB-роль создаётся/переводится в `LOGIN CREATEDB CREATEROLE NOSUPERUSER`;
+  безусловный `schema:update` убран (только `--schema-update`).
+- Добавлена проверка совместимости core по GraphQL (`core:compat`); `--doctor`
+  проверяет systemApps/webServers, метки, `dbms.host`, `pg_hba`, домены,
+  overlay, образы и версии утилит. README и TUI обновлены.

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -125,9 +126,9 @@ func baseDomainStep() Step {
 				map[string]any{"values": map[string]any{
 					"name":         c.O.BaseDomain,
 					"isBaseDomain": true,
-					"scope":        "global",
+					"scope":        domainScopeForBase(c.O.BaseDomain),
 					"kind":         "root",
-					"isPublic":     true,
+					"isPublic":     !isLocalBaseDomain(c.O.BaseDomain),
 				}})
 			if err != nil {
 				return fmt.Errorf("createDomain: %w", err)
@@ -138,6 +139,19 @@ func baseDomainStep() Step {
 			return nil
 		},
 	}
+}
+
+// isLocalBaseDomain — базовый домен в локальной плоскости (megapolos.local)
+// не должен создаваться как global/public корень.
+func isLocalBaseDomain(name string) bool {
+	return strings.EqualFold(strings.TrimSpace(name), "megapolos.local")
+}
+
+func domainScopeForBase(name string) string {
+	if isLocalBaseDomain(name) {
+		return "local"
+	}
+	return "global"
 }
 
 // domainExists — есть ли домен с таким именем.

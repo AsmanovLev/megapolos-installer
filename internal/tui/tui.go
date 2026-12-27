@@ -265,12 +265,16 @@ func Run(o *steps.Opts, jobs int) (runErr error) {
 	form.AddFormItem(newMarkerField("gui ref (ветка/тег/sha)", o.GUIRef, 0, true, func(s string) { o.GUIRef = strings.TrimSpace(s) }))
 	form.AddCheckbox("Независимый деплой (1 нода, домены из базового, GUI-app)", o.Standalone, func(b bool) { o.Standalone = b })
 	form.AddFormItem(newMarkerField("Базовый домен", o.BaseDomain, 0, true, func(s string) { o.BaseDomain = strings.TrimSpace(s) }))
-	guiModes := []string{"static: nginx на этой машине (быстро, оффлайн)", "app: приложение платформы с доменом и сертами (онлайн)", "none: без GUI"}
+	guiModes := []string{
+		"app: приложение платформы с доменом и сертами (основной режим)",
+		"static: nginx на этой машине (legacy, оффлайн)",
+		"none: без GUI",
+	}
 	guiIdx := 0
-	if o.GUIApp {
-		guiIdx = 1
-	} else if !o.GUI {
+	if !o.GUI {
 		guiIdx = 2
+	} else if !o.GUIApp {
+		guiIdx = 1
 	}
 	form.AddDropDown("GUI", guiModes, guiIdx, nil)
 	form.AddFormItem(newMarkerField("Домен GUI (app-режим)", o.GUIDomain, 0, false, func(s string) { o.GUIDomain = strings.TrimSpace(s) }))
@@ -312,6 +316,16 @@ func Run(o *steps.Opts, jobs int) (runErr error) {
 		}
 	})
 	form.AddFormItem(newMarkerField("network-pool (пул подсетей нод, F1)", o.NetworkPool, 0, false, func(s string) { o.NetworkPool = strings.TrimSpace(s) }))
+	if o.NodeMetrics.IntervalMs == 0 {
+		o.NodeMetrics = steps.NodeMetricsConfig{Enabled: true, IntervalMs: 60000, BatchSize: 5}
+	}
+	form.AddFormItem(newMarkerField("Имя ноды (пусто = hostname)", o.NodeName, 0, false, func(s string) { o.NodeName = strings.TrimSpace(s) }))
+	form.AddFormItem(newMarkerField("Домен ноды (пусто = <node>.<base>)", o.NodeDomain, 0, false, func(s string) { o.NodeDomain = strings.TrimSpace(s) }))
+	form.AddFormItem(newMarkerField("VPN pool (напр. 10.10.0.0/16)", o.VPNPool, 0, false, func(s string) { o.VPNPool = strings.TrimSpace(s) }))
+	form.AddFormItem(newMarkerField("ACME email (Let's Encrypt)", o.LeEmail, 0, false, func(s string) { o.LeEmail = strings.TrimSpace(s) }))
+	form.AddCheckbox("VPN VTI tunnel", o.VPNUseVti, func(b bool) { o.VPNUseVti = b })
+	form.AddCheckbox("Let's Encrypt staging", o.LeStaging, func(b bool) { o.LeStaging = b })
+	form.AddCheckbox("Сбор метрик нод (nodeMetrics)", o.NodeMetrics.Enabled, func(b bool) { o.NodeMetrics.Enabled = b })
 	form.AddButton("Начать установку", func() {
 		idx, _ := form.GetFormItemByLabel("Источник").(*tview.DropDown).GetCurrentOption()
 		choice := "gitlab"
@@ -333,19 +347,18 @@ func Run(o *steps.Opts, jobs int) (runErr error) {
 		}
 		o.GitBase, o.SrcKind, o.SrcHuman = src.Base, src.Kind, src.Human
 		gi, _ := form.GetFormItemByLabel("GUI").(*tview.DropDown).GetCurrentOption()
-		o.GUI, o.GUIApp = gi != 2, gi == 1
+		o.GUI, o.GUIApp = gi != 2, gi == 0
 		if o.Standalone {
 			// Независимый деплой: одна нода, всё авто из базового домена.
-			// GUI — приложение платформы; нода localhost; домены — из BaseDomain.
+			// GUI — приложение платформы; домен GUI берётся из cluster_settings.
 			o.GUIApp = true
 			o.GUI = true
 			o.AddSelfNode = true
-			if o.BaseDomain != "" {
-				o.GUIDomain = "gui." + o.BaseDomain
-			}
 		}
-		if o.GUIApp && o.GUIDomain == "" && o.BaseDomain != "" {
-			o.GUIDomain = "gui." + o.BaseDomain
+		if o.NodeName == "" {
+			if hn, err := os.Hostname(); err == nil && strings.TrimSpace(hn) != "" {
+				o.NodeName = strings.ToLower(strings.TrimSpace(hn))
+			}
 		}
 		if o.CoreRef == "" || o.GUIRef == "" {
 			runErr = fmt.Errorf("core/gui ref не могут быть пустыми")

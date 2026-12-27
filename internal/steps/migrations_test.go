@@ -59,6 +59,7 @@ func TestMigrationsSentinels(t *testing.T) {
 		"028-add-preset-tech-stacks.sql":    true, // INSERT ... WHERE NOT EXISTS
 		"040-backfill-domain-parent_id.sql": true, // UPDATE только parent_id IS NULL
 		"043-backfill-zones.sql":            true, // INSERT/UPDATE ... WHERE NOT EXISTS/NULL
+		"048-zero-domain-outer-ports.sql":   true, // UPDATE outer_port = NULL
 	}
 	for _, m := range migrations {
 		if m.Sentinel == "" && !allowNoSentinel[m.Name] {
@@ -71,18 +72,38 @@ func TestMigrationsSentinels(t *testing.T) {
 	}
 }
 
-// TestMigrationFilesExist — файлы реестра есть в ../..//megapolos-core/install.
-// Тест пропускается, если репозиторий ядра недоступен (сборка в изолированном
-// окружении/бандле).
+// TestMigrationFilesExist — файлы реестра есть в megapolos-core/install и
+// набор install/0*.sql (026+) совпадает с реестром (CI-проверка синхронизации).
+// Тест пропускается, если репозиторий ядра недоступен.
 func TestMigrationFilesExist(t *testing.T) {
-	root := filepath.Join("..", "..", "..", "megapolos-core", "install")
+	root := os.Getenv("MEGAPOLOS_CORE_DIR")
+	if root != "" {
+		root = filepath.Join(root, "install")
+	} else {
+		root = filepath.Join("..", "..", "..", "megapolos-core", "install")
+	}
 	if _, err := os.Stat(root); err != nil {
 		t.Skipf("каталог миграций ядра недоступен (%s): %v", root, err)
 	}
+	known := map[string]bool{}
 	for _, m := range migrations {
+		known[m.Name] = true
 		p := filepath.Join(root, m.Name)
 		if _, err := os.Stat(p); err != nil {
 			t.Errorf("файл миграции отсутствует: %s", p)
+		}
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatalf("readdir %s: %v", root, err)
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".sql") || len(name) < 3 || name[:3] < "026" {
+			continue
+		}
+		if !known[name] {
+			t.Errorf("в core есть миграция %s, отсутствующая в реестре установщика", name)
 		}
 	}
 }

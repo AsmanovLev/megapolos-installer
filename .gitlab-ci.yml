@@ -1,0 +1,18 @@
+stages:
+  - test
+
+variables:
+  # Ветка core для проверки синхронизации реестра миграций.
+  # После слияния MR !52 можно переключить на main.
+  MEGAPOLOS_CORE_CI_REF: "without_docker_swarm"
+
+test:
+  stage: test
+  image: golang:1.24-bookworm
+  before_script:
+    - apt-get update -qq && apt-get install -y -qq git ca-certificates >/dev/null
+    - git clone --depth 1 --branch "$MEGAPOLOS_CORE_CI_REF" https://gitlab.com/megapolos/megapolos-core.git ../megapolos-core
+  script:
+    - export MEGAPOLOS_CORE_DIR="$CI_PROJECT_DIR/../megapolos-core"
+    - go vet ./...
+    - go test ./...

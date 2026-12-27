@@ -70,7 +70,7 @@ fi
 
 # docker-образы (registry платформы + базовые для сборки приложений в контуре)
 mkdir -p "$BUNDLE/docker"
-for img in registry:2 nginx:latest node:18 busybox:1.35; do
+for img in registry:2 nginx:latest httpd:2 node:18 busybox:1.35; do
   tar_name="$(echo "$img" | tr ':/' '--').tar.gz"
   if $SSH "sudo docker image inspect $img >/dev/null 2>&1"; then
     echo "== docker-образ $img из VM"
