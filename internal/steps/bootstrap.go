@@ -863,6 +863,55 @@ func deployGUIApp(c *Ctx, w io.Writer, nodeID string) error {
 		fmt.Fprintln(w, "приложение megapolos-gui уже есть — проверяю образ/версию/инстанс")
 	}
 
+	// edition: get-or-create издание GUI на ветке --gui-ref. Без него версия и
+	// инстанс GUI оставались без edition (app.editions пуст, связи null).
+	editionBranch := strings.TrimSpace(c.O.GUIRef)
+	if editionBranch == "" {
+		editionBranch = "main"
+	}
+	editionID := ""
+	edData, err := gql(c, w, "{ getAllEdition { id branchName app { id } } }", nil)
+	if err != nil {
+		return err
+	}
+	var edList struct {
+		GetAllEdition []struct {
+			ID, BranchName string
+			App            struct{ ID string `json:"id"` } `json:"app"`
+		} `json:"getAllEdition"`
+	}
+	if err := json.Unmarshal(edData, &edList); err != nil {
+		return err
+	}
+	for _, e := range edList.GetAllEdition {
+		if e.App.ID == appID && e.BranchName == editionBranch {
+			editionID = e.ID
+			break
+		}
+	}
+	if editionID == "" {
+		edRes, err := gql(c, w, "mutation($values: EditionInput!) { createEdition(values: $values) { id } }",
+			map[string]any{"values": map[string]any{
+				"app": appID, "branchName": editionBranch, "title": editionBranch,
+				"autoCreateVersions": false, "autoRunLint": false, "autoRunTests": false,
+			}})
+		if err != nil {
+			return fmt.Errorf("createEdition(gui): %w", err)
+		}
+		var edParsed struct {
+			CreateEdition struct {
+				ID string `json:"id"`
+			} `json:"createEdition"`
+		}
+		if err := json.Unmarshal(edRes, &edParsed); err != nil {
+			return err
+		}
+		editionID = edParsed.CreateEdition.ID
+		fmt.Fprintf(w, "издание GUI создано (id=%s, branch=%s)\n", editionID, editionBranch)
+	} else {
+		fmt.Fprintf(w, "издание GUI уже есть (id=%s, branch=%s)\n", editionID, editionBranch)
+	}
+
 	// image: get-or-create + сборка только если ещё не Built
 	imageID := ""
 	imageStatus := ""
@@ -949,27 +998,38 @@ func deployGUIApp(c *Ctx, w io.Writer, nodeID string) error {
 	}
 
 	// configuration + app version: get-or-create
-	verData, err := gql(c, w, "{ getAllAppVersion { id version buildNumber app { id } configuration { id } } }", nil)
+	verData, err := gql(c, w, "{ getAllAppVersion { id version versionComment buildNumber app { id } configuration { id } edition { id } images { id } } }", nil)
 	if err != nil {
 		return err
 	}
+	type guiVersion struct {
+		ID, Version     string
+		VersionComment  string `json:"versionComment"`
+		BuildNumber     int
+		App             struct{ ID string `json:"id"` } `json:"app"`
+		Configuration   *struct {
+			ID string `json:"id"`
+		} `json:"configuration"`
+		Edition *struct {
+			ID string `json:"id"`
+		} `json:"edition"`
+		Images []struct {
+			ID string `json:"id"`
+		} `json:"images"`
+	}
 	var verList struct {
-		GetAllAppVersion []struct {
-			ID, Version   string
-			BuildNumber   int
-			App           struct{ ID string `json:"id"` } `json:"app"`
-			Configuration *struct {
-				ID string `json:"id"`
-			} `json:"configuration"`
-		} `json:"getAllAppVersion"`
+		GetAllAppVersion []guiVersion `json:"getAllAppVersion"`
 	}
 	if err := json.Unmarshal(verData, &verList); err != nil {
 		return err
 	}
 	verID, confID := "", ""
-	for _, v := range verList.GetAllAppVersion {
+	var matchedVer *guiVersion
+	for i := range verList.GetAllAppVersion {
+		v := &verList.GetAllAppVersion[i]
 		if v.App.ID == appID && v.BuildNumber == 1 {
 			verID = v.ID
+			matchedVer = v
 			if v.Configuration != nil {
 				confID = v.Configuration.ID
 			}
@@ -1028,7 +1088,7 @@ func deployGUIApp(c *Ctx, w io.Writer, nodeID string) error {
 
 		ver, err := gql(c, w, "mutation($d: AppVersionInput!, $images: [AppVersionImageInput!]!) { createAppVersion(appVersionData: $d, images: $images) { id } }",
 			map[string]any{
-				"d":      map[string]any{"app": appID, "configuration": confID, "buildNumber": 1, "version": "1.0.0"},
+				"d":      map[string]any{"app": appID, "configuration": confID, "buildNumber": 1, "version": "1.0.0", "edition": editionID},
 				"images": []any{map[string]any{"imageId": imageID}},
 			})
 		if err != nil {
@@ -1046,6 +1106,29 @@ func deployGUIApp(c *Ctx, w io.Writer, nodeID string) error {
 		fmt.Fprintf(w, "версия GUI создана (id=%s)\n", verID)
 	} else {
 		fmt.Fprintf(w, "версия GUI уже есть (id=%s, configuration=%s)\n", verID, confID)
+	}
+
+	// Если версия GUI уже существовала без издания — привязываем edition.
+	if matchedVer != nil && (matchedVer.Edition == nil || matchedVer.Edition.ID != editionID) {
+		images := []any{}
+		for _, im := range matchedVer.Images {
+			images = append(images, map[string]any{"imageId": im.ID})
+		}
+		if len(images) == 0 && imageID != "" {
+			images = append(images, map[string]any{"imageId": imageID})
+		}
+		if _, err := gql(c, w, "mutation($id: String!, $d: AppVersionUpdateInput!, $images: [AppVersionImageInput!]!) { editAppVersion(id: $id, appVersionData: $d, images: $images) }",
+			map[string]any{
+				"id": verID,
+				"d": map[string]any{
+					"version": matchedVer.Version, "versionComment": matchedVer.VersionComment,
+					"edition": editionID,
+				},
+				"images": images,
+			}); err != nil {
+			return fmt.Errorf("editAppVersion(edition): %w", err)
+		}
+		fmt.Fprintf(w, "издание версии GUI обновлено (id=%s, edition=%s)\n", verID, editionID)
 	}
 
 	// API URL и домен GUI — из ClusterSettings (единый источник после
@@ -1071,7 +1154,7 @@ func deployGUIApp(c *Ctx, w io.Writer, nodeID string) error {
 	}
 
 	// instance: get-or-create
-	instData, err := gql(c, w, "{ getAllAppInstance { id name app { id } } }", nil)
+	instData, err := gql(c, w, "{ getAllAppInstance { id name app { id } edition { id } } }", nil)
 	if err != nil {
 		return err
 	}
@@ -1079,17 +1162,31 @@ func deployGUIApp(c *Ctx, w io.Writer, nodeID string) error {
 		GetAllAppInstance []struct {
 			ID, Name string
 			App      struct{ ID string `json:"id"` } `json:"app"`
+			Edition  *struct {
+				ID string `json:"id"`
+			} `json:"edition"`
 		} `json:"getAllAppInstance"`
 	}
 	if err := json.Unmarshal(instData, &instList); err != nil {
 		return err
 	}
 	instanceExists := false
+	instanceID := ""
+	instanceHasEdition := false
 	for _, in := range instList.GetAllAppInstance {
 		if in.Name == appName && in.App.ID == appID {
 			instanceExists = true
+			instanceID = in.ID
+			instanceHasEdition = in.Edition != nil && in.Edition.ID != ""
 			break
 		}
+	}
+	if instanceExists && !instanceHasEdition {
+		if _, err := gql(c, w, "mutation($id: String!, $values: AppInstanceUpdateInput!) { editAppInstance(id: $id, values: $values) }",
+			map[string]any{"id": instanceID, "values": map[string]any{"edition": editionID}}); err != nil {
+			return fmt.Errorf("editAppInstance(edition): %w", err)
+		}
+		fmt.Fprintf(w, "издание инстанса GUI обновлено (id=%s, edition=%s)\n", instanceID, editionID)
 	}
 	if !instanceExists {
 		port := map[string]any{
@@ -1110,7 +1207,7 @@ func deployGUIApp(c *Ctx, w io.Writer, nodeID string) error {
 		// и установка падает с "context deadline exceeded").
 		if _, err := apiQueryLong(c, c.O.Token, "mutation($d: InstanceDataInput!, $v: ID!) { createConfiguratedInstance(instanceData: $d, appVersionId: $v) { id } }",
 			map[string]any{
-				"d": map[string]any{"name": appName, "containers": []any{container}},
+				"d": map[string]any{"name": appName, "edition": editionID, "containers": []any{container}},
 				"v": verID,
 			}); err != nil {
 			return fmt.Errorf("createConfiguratedInstance: %w", err)
