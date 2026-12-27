@@ -1,8 +1,8 @@
 # megapolos-installer
 
 Установщик Megapolos (megapolos-core + megapolos-gui) — один статический Go-бинарь
-с TUI (tview) и headless-режимом. Работает онлайн (GitHub-релиз `slim-latest` или
-gitlab-репо/кэши хоста) и полностью оффлайн (squashfs-бандл).
+с TUI (tview) и headless-режимом. Работает онлайн (GitLab-релиз `slim-latest` или
+git-репозитории/кэши хоста) и полностью оффлайн (squashfs-бандл).
 
 Оркестрация установки — нативная: установщик дёргает GraphQL ядра (нода → INIT →
 PREPARE FOR CORE → INSTALL REGISTRY → сборка образа GUI → инстанс), без вызова
@@ -10,10 +10,10 @@ PREPARE FOR CORE → INSTALL REGISTRY → сборка образа GUI → ин
 
 ## Быстрый старт
 
-Онлайн (релиз `slim-latest` на GitHub):
+Онлайн (релиз `slim-latest` в GitLab):
 
 ```bash
-curl -fsSL https://github.com/AsmanovLev/megapolos-installer/releases/latest/download/install.sh | \
+curl -fsSL https://gitlab.com/megapolos/megapolos-installer/-/releases/permalink/latest/downloads/install.sh | \
   sudo bash -s -- --standalone --base-domain=example.local
 ```
 

@@ -2,7 +2,7 @@
 # =============================================================================
 # megapolos-installer install script — curl -fsSL https://install.megapolos.dev | bash
 #
-# Downloads the latest release binary from GitHub and runs it.
+# Downloads the latest release binary from GitLab and runs it.
 # Supports: Linux x86_64 (amd64)
 # =============================================================================
 set -euo pipefail
@@ -11,9 +11,10 @@ set -euo pipefail
 # любом сбое не получить «RESULT: unbound variable» под set -u.
 RESULT=0
 
-REPO="AsmanovLev/megapolos-installer"
-INSTALLER_URL_BASE="${MEGAPOLOS_INSTALLER_URL_BASE:-https://github.com/${REPO}/releases/download}"
-LATEST_URL="https://api.github.com/repos/${REPO}/releases/latest"
+REPO="megapolos/megapolos-installer"
+REPO_API="${REPO//\//%2F}"
+INSTALLER_URL_BASE="${MEGAPOLOS_INSTALLER_URL_BASE:-https://gitlab.com/${REPO}/-/releases}"
+LATEST_URL="https://gitlab.com/api/v4/projects/${REPO_API}/releases/permalink/latest"
 
 # Colors
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; NC='\033[0m'
@@ -68,7 +69,7 @@ info "Arch: $ARCH_TAG"
 # Fetch latest release tag
 info "Fetching latest release info..."
 RELEASE_JSON=$(curl -fsSL --max-time 30 --retry 3 --retry-all-errors --retry-delay 2 "$LATEST_URL") \
-  || err "Failed to fetch releases from GitHub (check internet)"
+  || err "Failed to fetch releases from GitLab (check internet)"
 
 TAG=$(echo "$RELEASE_JSON" | python3 -c "
 import sys, json
@@ -89,7 +90,7 @@ TMP_DIR=$(mktemp -d)
 trap "rm -rf $TMP_DIR" EXIT
 
 info "Downloading ${BIN_NAME} for ${ARCH_TAG}..."
-ASSET_URL="${INSTALLER_URL_BASE}/${TAG}/${BIN_NAME}"
+ASSET_URL="${INSTALLER_URL_BASE}/${TAG}/downloads/${BIN_NAME}"
 DEST="${TMP_DIR}/${BIN_NAME}"
 
 curl -fsSL --max-time 120 --retry 3 --retry-all-errors --retry-delay 2 -o "$DEST" "$ASSET_URL" \
@@ -102,7 +103,7 @@ fi
 
 # Verify binary checksum (install.sh is verified by HTTPS transport)
 info "Verifying checksum..."
-CHECKSUM_URL="${INSTALLER_URL_BASE}/${TAG}/SHA256SUMS.txt"
+CHECKSUM_URL="${INSTALLER_URL_BASE}/${TAG}/downloads/SHA256SUMS.txt"
 CHECKSUM_FILE="${TMP_DIR}/SHA256SUMS.txt"
 curl -fsSL --max-time 30 --retry 3 --retry-all-errors --retry-delay 2 -o "$CHECKSUM_FILE" "$CHECKSUM_URL" \
   || err "Failed to download checksums"
