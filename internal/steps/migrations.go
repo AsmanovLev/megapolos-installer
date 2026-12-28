@@ -231,6 +231,26 @@ var migrations = []migration{
 			"multi_merge_request.source_version_id", "multi_merge_request.target_version_id",
 		},
 	},
+	{
+		// Оставшиеся возможности MR: checks, метки, пользователи, уведомления,
+		// метаданные версии, обязательные approvals.
+		Name: "051-mr-remaining.sql",
+		Sentinel: colSentinels([]string{
+			"app_version.change_kind", "app_version.merge_request_id",
+			"merge_request_comment.side", "notification.is_read",
+		}),
+		ExpectTable: "merge_request_check",
+		ExpectTables: []string{
+			"label", "multi_merge_request_label", "multi_merge_request_assignee",
+			"multi_merge_request_reviewer", "notification",
+		},
+		ExpectColumn: "app_version.change_kind",
+		ExpectColumns: []string{
+			"app.required_approvals", "app_version.author_name",
+			"app_version.merge_request_id", "merge_request_comment.side",
+			"merge_request_comment.commit_id", "merge_request_comment.line_end",
+		},
+	},
 }
 
 // colSentinels — SQL-проверка существования набора колонок table.column.
