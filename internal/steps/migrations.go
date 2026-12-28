@@ -211,6 +211,26 @@ var migrations = []migration{
 		ExpectColumn:  "node.network_local_cidr",
 		ExpectColumns: []string{"node.network_local_interface", "node.manage_local_network"},
 	},
+	{
+		// GitLab-подобный workflow MR: поля MR, комментарии, approvals, активность.
+		Name: "050-merge-request-workflow.sql",
+		Sentinel: colSentinels([]string{
+			"multi_merge_request.number", "multi_merge_request.draft",
+			"multi_merge_request.conflict_resolutions", "multi_merge_request.merged_at",
+		}),
+		ExpectTable:  "merge_request_comment",
+		ExpectTables: []string{"merge_request_approval", "merge_request_activity"},
+		ExpectColumn: "multi_merge_request.number",
+		ExpectColumns: []string{
+			"multi_merge_request.author_name", "multi_merge_request.draft",
+			"multi_merge_request.labels", "multi_merge_request.assignees",
+			"multi_merge_request.reviewers", "multi_merge_request.merge_strategy",
+			"multi_merge_request.merge_commit_message", "multi_merge_request.merged_at",
+			"multi_merge_request.merged_by", "multi_merge_request.closed_at",
+			"multi_merge_request.conflict_resolutions",
+			"multi_merge_request.source_version_id", "multi_merge_request.target_version_id",
+		},
+	},
 }
 
 // colSentinels — SQL-проверка существования набора колонок table.column.
