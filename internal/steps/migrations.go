@@ -250,6 +250,10 @@ var migrations = []migration{
 			"app_version.merge_request_id", "merge_request_comment.side",
 			"merge_request_comment.commit_id", "merge_request_comment.line_end",
 		},
+	{
+		// Backfill: первая версия издания всегда change_kind='initial'.
+		Name:     "052-fix-initial-change-kind.sql",
+		Sentinel: "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM app_version WHERE is_zero = true AND change_kind IN ('manual', 'version'))",
 	},
 }
 
