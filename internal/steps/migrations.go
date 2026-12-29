@@ -250,10 +250,52 @@ var migrations = []migration{
 			"app_version.merge_request_id", "merge_request_comment.side",
 			"merge_request_comment.commit_id", "merge_request_comment.line_end",
 		},
+	},
 	{
 		// Backfill: первая версия издания всегда change_kind='initial'.
 		Name:     "052-fix-initial-change-kind.sql",
 		Sentinel: "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM app_version WHERE is_zero = true AND change_kind IN ('manual', 'version'))",
+	},
+	{
+		// app_instance.user_id становится nullable: инстансы больше не создают
+		// отдельного пользователя.
+		Name:     "053-app-instance-user-nullable.sql",
+		Sentinel: "SELECT 1 FROM information_schema.columns WHERE table_name='app_instance' AND column_name='user_id' AND is_nullable='YES'",
+	},
+	{
+		// Пользователи, пароли, сессии/refresh, PAT, одноразовые токены, аудит.
+		Name: "054-users-auth.sql",
+		Sentinel: colSentinels([]string{
+			"user.email", "user.password_hash", "user.status", "user.token_version",
+		}),
+		ExpectTable: "user_session",
+		ExpectTables: []string{
+			"personal_access_token", "auth_one_time_token", "auth_audit_log",
+		},
+		ExpectColumn: "user.email",
+		ExpectColumns: []string{
+			"user.password_hash", "user.status", "user.must_change_password",
+			"user.token_version", "user.is_system",
+		},
+	},
+	{
+		// Каталог групп/привилегий: is_root/is_system, granted_by_user_id,
+		// уникальные индексы, служебные группы/пользователи.
+		Name: "055-access-catalog.sql",
+		Sentinel: colSentinels([]string{
+			"group_user.is_root", "group_user.is_system",
+			"group_user_privilege.granted_by_user_id",
+		}),
+		ExpectColumn: "group_user.is_root",
+		ExpectColumns: []string{
+			"group_user.is_system", "group_user_privilege.granted_by_user_id",
+		},
+	},
+	{
+		// Env-переменные с типом password у configuration/container.
+		Name: "056-env-password-type.sql",
+		Sentinel: "SELECT 1 WHERE EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='container_env_option' AND column_name='type') AND EXISTS (SELECT 1 FROM pg_constraint WHERE conname='configuration_env_option_type_check' AND pg_get_constraintdef(oid) LIKE '%password%')",
+		ExpectColumn: "container_env_option.type",
 	},
 }
 
