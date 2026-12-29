@@ -297,6 +297,25 @@ var migrations = []migration{
 		Sentinel: "SELECT 1 WHERE EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='container_env_option' AND column_name='type') AND EXISTS (SELECT 1 FROM pg_constraint WHERE conname='configuration_env_option_type_check' AND pg_get_constraintdef(oid) LIKE '%password%')",
 		ExpectColumn: "container_env_option.type",
 	},
+	{
+		// Привязка уведомлений/MR/версий к пользователю (nullable FK) + backfill.
+		Name: "057-email-notifications-mr-users.sql",
+		Sentinel: colSentinels([]string{
+			"multi_merge_request.author_user_id",
+			"multi_merge_request.merged_by_user_id",
+			"merge_request_comment.author_user_id",
+			"notification.recipient_user_id",
+		}),
+		ExpectColumn: "multi_merge_request.author_user_id",
+		ExpectColumns: []string{
+			"multi_merge_request.merged_by_user_id",
+			"merge_request_comment.author_user_id",
+			"merge_request_activity.author_user_id",
+			"merge_request_approval.reviewer_user_id",
+			"app_version.author_user_id",
+			"notification.recipient_user_id",
+		},
+	},
 }
 
 // colSentinels — SQL-проверка существования набора колонок table.column.
